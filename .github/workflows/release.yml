@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  verify:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.validate.outputs.sha }}
+      version: ${{ steps.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate tag and package
+        id: validate
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import os, re, subprocess, tomllib
+          from pathlib import Path
+          tag = os.environ["RELEASE_TAG"]
+          pattern = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.[1-9][0-9]*)?"
+          assert re.fullmatch(pattern, tag), "Invalid release tag"
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          tagged = subprocess.check_output(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"], text=True).strip()
+          assert head == tagged, "HEAD does not match the release tag"
+          package = tomllib.loads(Path("Cargo.toml").read_text())["package"]
+          assert package["name"] == "recall-delete"
+          assert package["version"] == tag[1:]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"sha={head}\nversion={tag[1:]}\n")
+          PYTHON
+      - name: Validate extension manifest
+        shell: bash
+        run: |
+          cargo run --locked -- --recall-extension-manifest > manifest.json
+          python3 - <<'PYTHON'
+          import json, os, re
+          from pathlib import Path
+          manifest = json.loads(Path("manifest.json").read_text())
+          version = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.[1-9][0-9]*)?"
+          assert manifest["name"] == "delete"
+          assert manifest["version"] == os.environ["RELEASE_TAG"][1:]
+          assert type(manifest["protocol"]) is int and manifest["protocol"] == 2
+          assert isinstance(manifest["min_recall"], str) and re.fullmatch(version, manifest["min_recall"])
+          print(json.dumps(manifest, sort_keys=True))
+          PYTHON
+
+  build:
+    permissions:
+      contents: read
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-15
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      VALIDATED_SHA: ${{ needs.verify.outputs.sha }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - name: Validate checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$VALIDATED_SHA"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          COPYFILE_DISABLE=1 tar -C "target/${BUILD_TARGET}/release" -czf "dist/recall-delete-v${VERSION}-${BUILD_TARGET}.tar.gz" recall-delete
+      - name: Package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Compress-Archive -Path "target/$env:BUILD_TARGET/release/recall-delete.exe" -DestinationPath "dist/recall-delete-v$env:VERSION-$env:BUILD_TARGET.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recall-delete-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: recall-delete-*
+          merge-multiple: true
+          path: dist
+      - name: Generate checksums
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib
+          from pathlib import Path
+          directory = Path("dist")
+          archives = sorted(directory.glob("recall-delete-v*"))
+          assert len(archives) == 5, "Expected five release archives"
+          with (directory / "checksums.txt").open("w") as output:
+              for archive in archives:
+                  output.write(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+          PYTHON
+      - name: Publish release
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets=(
+            "dist/recall-delete-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "dist/recall-delete-${RELEASE_TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            "dist/recall-delete-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz"
+            "dist/recall-delete-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
+            "dist/recall-delete-${RELEASE_TAG}-x86_64-pc-windows-msvc.zip"
+            dist/checksums.txt
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [[ "$(gh release view "$RELEASE_TAG" --json isDraft -q .isDraft)" != "true" ]]; then
+              echo "The release is already published; its assets cannot be replaced." >&2
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" --clobber "${assets[@]}"
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes ${flags[@]+"${flags[@]}"}
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false ${flags[@]+"${flags[@]}"}
