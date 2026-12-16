@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+mod restore;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,12 +7,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::adapters;
 use crate::fs_ops::{
-    copy_path, ensure_dir_0700, move_path, nonexistent_target_is_within_any, remove_path,
-    sanitize_component,
+    copy_path, ensure_dir_0700, move_path, open_regular_non_symlink_file, sanitize_component,
+    validate_path_symlinks,
 };
-use crate::recall_cli::{RecallCli, SessionInfo, UnforgetOutcome};
+use crate::recall_cli::SessionInfo;
+
+pub use restore::restore_trash;
+#[cfg(test)]
+pub use restore::{restore_single_entry_with_roots, sort_restore_entries_top_down};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -167,6 +171,14 @@ pub fn move_roots_to_trash(
     roots: &[PathBuf],
     trash_dir: &Path,
 ) -> std::result::Result<TrashMove, MoveTrashError> {
+    for root in roots {
+        if let Err(error) = validate_path_symlinks(root) {
+            return Err(MoveTrashError {
+                error: error.context(format!("refusing to trash {}", root.display())),
+                rollback_failed: false,
+            });
+        }
+    }
     let mut moved = Vec::new();
     for (index, root) in roots.iter().enumerate() {
         let dest = trash_path_for_root(trash_dir, index, root);
@@ -230,7 +242,7 @@ pub fn list_trash_under(root: &Path) -> Result<Vec<TrashEntry>> {
         }
         let dir = item.path();
         let manifest_path = dir.join("manifest.json");
-        let Ok(file) = fs::File::open(&manifest_path) else {
+        let Ok(file) = open_regular_non_symlink_file(&manifest_path) else {
             continue;
         };
         let Ok(manifest) = serde_json::from_reader::<_, TrashManifest>(file) else {
@@ -251,215 +263,6 @@ pub fn list_trash_under(root: &Path) -> Result<Vec<TrashEntry>> {
     }
     entries.sort_by(|a, b| b.deleted_at_ms.cmp(&a.deleted_at_ms).then_with(|| a.name.cmp(&b.name)));
     Ok(entries)
-}
-
-pub fn sort_restore_entries_top_down(entries: &mut [TrashEntry]) {
-    let parent_map: HashMap<String, Option<String>> = entries
-        .iter()
-        .map(|entry| (entry.recall_session_id.clone(), entry.parent_session_id.clone()))
-        .collect();
-    let mut computed_depth: HashMap<String, usize> = HashMap::new();
-    for entry in entries.iter() {
-        let mut depth = 0usize;
-        let mut cursor = entry.parent_session_id.as_deref();
-        let mut visited = HashSet::new();
-        visited.insert(entry.recall_session_id.as_str());
-        while let Some(parent_id) = cursor {
-            if !visited.insert(parent_id) {
-                break;
-            }
-            depth += 1;
-            cursor = parent_map.get(parent_id).and_then(|p| p.as_deref());
-        }
-        let effective = if depth > 0 { depth } else { entry.depth };
-        computed_depth.insert(entry.recall_session_id.clone(), effective);
-    }
-    entries.sort_by(|a, b| {
-        let da = computed_depth.get(&a.recall_session_id).copied().unwrap_or(a.depth);
-        let db = computed_depth.get(&b.recall_session_id).copied().unwrap_or(b.depth);
-        da.cmp(&db)
-            .then_with(|| a.deleted_at_ms.cmp(&b.deleted_at_ms))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-}
-
-pub fn restore_trash(
-    cli: &RecallCli,
-    name: &str,
-    restore_batch: bool,
-) -> Result<Vec<RestoreResult>> {
-    let all = list_trash()?;
-    let target = all
-        .iter()
-        .find(|entry| entry.name == name)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("trash entry not found: {name}"))?;
-
-    let mut to_restore = if restore_batch && let Some(batch_id) = target.batch_id.as_deref() {
-        all.into_iter()
-            .filter(|entry| entry.batch_id.as_deref() == Some(batch_id))
-            .collect::<Vec<_>>()
-    } else {
-        vec![target]
-    };
-
-    sort_restore_entries_top_down(&mut to_restore);
-
-    let mut results = Vec::with_capacity(to_restore.len());
-    for entry in to_restore {
-        let trusted_roots = adapters::trusted_roots_for_source(&entry.source)?;
-        results.push(restore_single_entry_with_roots(cli, &entry, &trusted_roots)?);
-    }
-    Ok(results)
-}
-
-pub fn restore_single_entry_with_roots(
-    cli: &RecallCli,
-    entry: &TrashEntry,
-    trusted_roots: &[PathBuf],
-) -> Result<RestoreResult> {
-    let manifest: TrashManifest =
-        serde_json::from_reader(fs::File::open(entry.dir.join("manifest.json"))?)?;
-
-    for (index, original) in manifest.original_paths.iter().enumerate() {
-        let original = PathBuf::from(original);
-        let backup = trash_path_for_root(&entry.dir, index, &original);
-        if fs::symlink_metadata(&backup).is_err() {
-            bail!(
-                "incomplete trash backup in {}: missing expected backup {}",
-                entry.dir.display(),
-                backup.display()
-            );
-        }
-        if !nonexistent_target_is_within_any(&original, trusted_roots) {
-            bail!(
-                "refusing to restore {} outside trusted roots for source {}",
-                original.display(),
-                manifest.source
-            );
-        }
-        match fs::symlink_metadata(&original) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Ok(_) => {
-                bail!(
-                    "cannot restore {}; destination path or symlink already exists",
-                    original.display()
-                );
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to inspect restore destination {}", original.display())
-                });
-            }
-        }
-    }
-
-    let export_path = entry.dir.join("recall-session.jsonl");
-    let opencode_export_path = entry.dir.join("session-export.json");
-    match manifest.backup_kind {
-        BackupKind::Normal => {
-            if !export_path.is_file() {
-                bail!(
-                    "incomplete trash backup in {}: missing recall-session.jsonl",
-                    entry.dir.display()
-                );
-            }
-        }
-        BackupKind::Opencode => {
-            if !opencode_export_path.is_file() {
-                bail!(
-                    "incomplete OpenCode trash backup in {}: missing session-export.json",
-                    entry.dir.display()
-                );
-            }
-            if !manifest.recall_session_id.starts_with("forgotten:") && !export_path.is_file() {
-                bail!(
-                    "incomplete OpenCode trash backup in {}: missing recall-session.jsonl",
-                    entry.dir.display()
-                );
-            }
-        }
-        BackupKind::AlreadyForgotten => {}
-    }
-
-    let mut copied: Vec<PathBuf> = Vec::new();
-    for (index, original) in manifest.original_paths.iter().enumerate() {
-        let original = PathBuf::from(original);
-        let backup = trash_path_for_root(&entry.dir, index, &original);
-        if let Err(error) = copy_path(&backup, &original) {
-            for restored in copied.iter().rev() {
-                let _ = remove_path(restored);
-            }
-            return Err(error);
-        }
-        copied.push(original);
-    }
-
-    if manifest.source == "codex"
-        && let Err(error) = adapters::restore_codex_session_index(&entry.dir)
-    {
-        for restored in copied.iter().rev() {
-            let _ = remove_path(restored);
-        }
-        return Err(error);
-    }
-
-    if manifest.backup_kind == BackupKind::Opencode {
-        let native_ok =
-            adapters::restore_opencode_export(&manifest.source_id, &opencode_export_path)?;
-        if !native_ok {
-            eprintln!(
-                "OpenCode native import could not be verified; preserved export backup at {}",
-                opencode_export_path.display()
-            );
-            bail!(
-                "OpenCode native import did not confirm restore for {}; preserved {}",
-                manifest.source_id,
-                opencode_export_path.display()
-            );
-        }
-    }
-
-    let outcome: UnforgetOutcome = match manifest.backup_kind {
-        BackupKind::AlreadyForgotten => {
-            eprintln!(
-                "restored native files for already-forgotten {} {}; tombstone kept. Run `recall session unforget --source {} --source-id {}` followed by `recall sync` to re-index.",
-                manifest.source, manifest.source_id, manifest.source, manifest.source_id
-            );
-            UnforgetOutcome {
-                restored_mode: Some("already_forgotten_native_only".to_string()),
-                session_id: None,
-            }
-        }
-        BackupKind::Opencode if manifest.recall_session_id.starts_with("forgotten:") => {
-            eprintln!(
-                "restored OpenCode session {} for already-forgotten entry; tombstone kept. Run `recall session unforget --source opencode --source-id {}` followed by `recall sync` to re-index.",
-                manifest.source_id, manifest.source_id
-            );
-            UnforgetOutcome {
-                restored_mode: Some("already_forgotten_native_only".to_string()),
-                session_id: None,
-            }
-        }
-        BackupKind::Normal | BackupKind::Opencode => match cli.unforget_restore(&export_path) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                for restored in copied.iter().rev() {
-                    let _ = remove_path(restored);
-                }
-                return Err(error);
-            }
-        },
-    };
-
-    fs::remove_dir_all(&entry.dir)?;
-    Ok(RestoreResult {
-        entry: entry.name.clone(),
-        source: manifest.source,
-        source_id: manifest.source_id,
-        restored_mode: outcome.restored_mode,
-        session_id: outcome.session_id,
-    })
 }
 
 pub fn purge_trash(name: &str) -> Result<TrashEntry> {
@@ -496,7 +299,7 @@ pub fn empty_trash_under(root: &Path) -> Result<usize> {
             continue;
         }
         let manifest_path = path.join("manifest.json");
-        let valid = fs::File::open(&manifest_path)
+        let valid = open_regular_non_symlink_file(&manifest_path)
             .ok()
             .and_then(|file| serde_json::from_reader::<_, TrashManifest>(file).ok())
             .is_some();

@@ -71,13 +71,9 @@ pub fn filter_forgotten_entries(
     if source_id.is_some() && source.is_none() {
         bail!("--forgotten with --source-id requires --source");
     }
+    let _ = source;
     let mut targets = Vec::new();
     for entry in entries {
-        if let Some(expected_source) = source
-            && entry.source != expected_source
-        {
-            continue;
-        }
         if let Some(expected_sid) = source_id
             && entry.source_id != expected_sid
         {
@@ -294,6 +290,19 @@ fn check_overlapping_plans(planned: &[(&TargetEntry, DeletePlan)]) -> Result<()>
     Ok(())
 }
 
+pub fn forgotten_target_has_local_native_data(session: &SessionInfo) -> Result<bool> {
+    let native_command = adapters::delete_command_for(&session.source, &session.source_id)?;
+    let native_roots = adapters::native_roots_for_session(session)?;
+    match session.source.as_str() {
+        "codex" => {
+            Ok(!native_roots.is_empty()
+                || adapters::codex_session_index_has_id(&session.source_id)?)
+        }
+        "opencode" => adapters::opencode_forgotten_session_present(&session.source_id),
+        _ => Ok(!native_roots.is_empty() || native_command.is_some()),
+    }
+}
+
 pub fn execute_batch(
     cli: &RecallCli,
     targets: &[TargetEntry],
@@ -303,17 +312,12 @@ pub fn execute_batch(
 ) -> Result<Vec<DeleteResult>> {
     let mut planned: Vec<(&TargetEntry, DeletePlan)> = Vec::with_capacity(targets.len());
     for target in targets {
-        if target.already_forgotten {
-            let native_command =
-                adapters::delete_command_for(&target.session.source, &target.session.source_id)?;
-            let native_roots = adapters::native_roots_for_session(&target.session)?;
-            if native_roots.is_empty() && native_command.is_none() {
-                eprintln!(
-                    "skipping forgotten {} {}: no local native files found",
-                    target.session.source, target.session.source_id
-                );
-                continue;
-            }
+        if target.already_forgotten && !forgotten_target_has_local_native_data(&target.session)? {
+            eprintln!(
+                "skipping forgotten {} {}: no local native files found",
+                target.session.source, target.session.source_id
+            );
+            continue;
         }
         let plan = plan_session(&target.session, mode, include_children)?;
         planned.push((target, plan));
@@ -435,6 +439,9 @@ fn execute_one(
         if plan.native_already_missing {
             if let Some(dir) = &prepared_trash {
                 trash_dir_out = Some(dir.to_string_lossy().into_owned());
+            }
+            if session.source == "codex" {
+                adapters::prune_codex_session_index(&session.source_id)?;
             }
             return Ok(());
         }
