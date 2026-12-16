@@ -1,6 +1,6 @@
 [package]
 name = "recall-delete"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 description = "Official session delete and trash extension for Recall"
 edition = "2024"
 license = "MIT"
