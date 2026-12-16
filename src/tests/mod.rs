@@ -1,0 +1,282 @@
+mod adapters_and_trash;
+mod hardening;
+
+use std::collections::HashMap;
+use std::fs;
+
+use clap::Parser;
+use serde_json::json;
+
+use super::{Cli, Command, TrashArgs, TrashCommand, manifest_json};
+use crate::adapters::{
+    claude_session_roots_under, codex_session_roots_under, delete_command_for,
+    prune_codex_session_index_under, restore_codex_session_index_under,
+};
+use crate::delete::expand_targets_with_loader;
+use crate::recall_cli::parse_session_show;
+
+#[test]
+fn manifest_matches_package_and_protocol_contract() {
+    let manifest = manifest_json();
+    assert_eq!(manifest["name"], "delete");
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest["protocol"], 2);
+    assert_eq!(manifest["min_recall"], "1.1.0-rc.3");
+}
+
+#[test]
+fn cli_parses_manifest_delete_and_trash_commands() {
+    let manifest_cli = Cli::try_parse_from(["recall-delete", "--recall-extension-manifest"])
+        .expect("manifest flag");
+    assert!(manifest_cli.print_manifest);
+
+    let delete_cli = Cli::try_parse_from([
+        "recall-delete",
+        "delete",
+        "--id",
+        "sess-1",
+        "--id",
+        "sess-2",
+        "--dry-run",
+        "--format",
+        "json",
+    ])
+    .expect("delete subcommand");
+    assert!(matches!(delete_cli.command, Some(Command::Delete(_))));
+
+    assert!(
+        Cli::try_parse_from(["recall-delete", "delete", "--forgotten", "--id", "sess-1"]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["recall-delete", "delete", "--forgotten", "--ids-file", "ids.txt"])
+            .is_err()
+    );
+
+    let trash_cli = Cli::try_parse_from(["recall-delete", "trash", "list", "--format", "json"])
+        .expect("trash list subcommand");
+    assert!(matches!(
+        trash_cli.command,
+        Some(Command::Trash(TrashArgs { command: Some(TrashCommand::List { .. }) }))
+    ));
+
+    let purge_cli = Cli::try_parse_from([
+        "recall-delete",
+        "trash",
+        "purge",
+        "entry-1",
+        "--yes",
+        "--format",
+        "json",
+    ])
+    .expect("trash purge subcommand");
+    assert!(matches!(
+        purge_cli.command,
+        Some(Command::Trash(TrashArgs { command: Some(TrashCommand::Purge { .. }) }))
+    ));
+}
+
+#[test]
+fn parse_session_show_requires_binding_fields_ignores_locations_and_related() {
+    let missing_native = json!({
+        "session": {
+            "id": "p1",
+            "source": "claude-code",
+            "source_id": "11111111-1111-4111-8111-111111111111",
+            "is_import": false
+        }
+    });
+    assert!(parse_session_show(&missing_native).is_err());
+
+    let missing_import = json!({
+        "session": {
+            "id": "p1",
+            "source": "claude-code",
+            "source_id": "11111111-1111-4111-8111-111111111111",
+            "native_bound": true
+        }
+    });
+    assert!(parse_session_show(&missing_import).is_err());
+
+    let payload = json!({
+        "session": {
+            "id": "parent-1",
+            "source": "claude-code",
+            "source_id": "11111111-1111-4111-8111-111111111111",
+            "title": "Parent",
+            "is_import": false,
+            "native_bound": true,
+            "source_file_path": null,
+            "locations": [
+                { "source_file_path": "/other-host/parent.jsonl" }
+            ],
+            "topology": {
+                "children": [
+                    {
+                        "id": "child-1",
+                        "source": "claude-code",
+                        "source_id": "agent-1",
+                        "relation": "spawn"
+                    },
+                    {
+                        "id": "child-2",
+                        "source": "claude-code",
+                        "source_id": "agent-2",
+                        "relation": "fork"
+                    }
+                ]
+            }
+        },
+        "related": [
+            {
+                "id": "peer-1",
+                "source": "claude-code",
+                "source_id": "peer-sid",
+                "parent_id": "parent-1",
+                "depth": 1,
+                "relation": "peer"
+            },
+            {
+                "id": "sibling-1",
+                "source": "claude-code",
+                "source_id": "sib-sid",
+                "parent_id": "root-0",
+                "depth": 1,
+                "relation": "spawn"
+            }
+        ]
+    });
+    let info = parse_session_show(&payload).expect("parsed show");
+    assert_eq!(info.source_file_path, None);
+    assert_eq!(info.children.len(), 2);
+    let child_ids: Vec<&str> = info.children.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(child_ids, vec!["child-1", "child-2"]);
+    assert!(!child_ids.contains(&"peer-1"));
+    assert!(!child_ids.contains(&"sibling-1"));
+}
+
+#[test]
+fn expand_targets_walks_topology_children_recursively_deepest_first() {
+    let parent = parse_session_show(&json!({
+        "session": {
+            "id": "parent",
+            "source": "claude-code",
+            "source_id": "11111111-1111-4111-8111-111111111111",
+            "is_import": false,
+            "native_bound": true,
+            "source_file_path": null,
+            "topology": { "children": [{ "id": "child", "relation": "spawn" }] }
+        }
+    }))
+    .expect("parent");
+    let child = parse_session_show(&json!({
+        "session": {
+            "id": "child",
+            "source": "claude-code",
+            "source_id": "agent-child",
+            "is_import": false,
+            "native_bound": true,
+            "source_file_path": null,
+            "topology": { "children": [{ "id": "grandchild", "relation": "fork" }] }
+        }
+    }))
+    .expect("child");
+    let grandchild = parse_session_show(&json!({
+        "session": {
+            "id": "grandchild",
+            "source": "claude-code",
+            "source_id": "agent-grandchild",
+            "is_import": false,
+            "native_bound": true,
+            "source_file_path": null,
+            "topology": { "children": [{ "id": "parent", "relation": "spawn" }] }
+        }
+    }))
+    .expect("grandchild");
+
+    let mut store = HashMap::new();
+    store.insert("child".to_string(), child);
+    store.insert("grandchild".to_string(), grandchild);
+
+    let targets = expand_targets_with_loader(vec![parent], true, |id| {
+        store.get(id).cloned().ok_or_else(|| anyhow::anyhow!("not found: {id}"))
+    })
+    .expect("expanded");
+    let ids: Vec<&str> = targets.iter().map(|t| t.session.id.as_str()).collect();
+    assert_eq!(ids, vec!["grandchild", "child", "parent"]);
+    assert_eq!(targets[0].depth, 2);
+    assert_eq!(targets[1].depth, 1);
+    assert_eq!(targets[2].depth, 0);
+}
+
+#[test]
+fn delete_command_validation_rejects_bad_ids() {
+    assert!(delete_command_for("codex", "not-a-uuid").is_err());
+    assert!(delete_command_for("codex", "-flag").is_err());
+    let cmd = delete_command_for("codex", "11111111-1111-4111-8111-111111111111")
+        .expect("valid codex")
+        .expect("some cmd");
+    assert_ne!(cmd.program.to_ascii_lowercase(), "cmd.exe");
+    assert!(delete_command_for("opencode", "-inject").is_err());
+    assert!(delete_command_for("opencode", "bad&echo").is_err());
+    assert!(delete_command_for("opencode", "ses_abc-123").expect("valid opencode").is_some());
+}
+
+#[test]
+fn claude_roots_preserve_subagents_dir_and_collect_other_artifacts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let claude_dir = tmp.path().join(".claude");
+    let proj = claude_dir.join("projects").join("demo");
+    fs::create_dir_all(&proj).expect("mkdir");
+    let sid = "22222222-2222-4222-8222-222222222222";
+    let transcript = proj.join(format!("{sid}.jsonl"));
+    let artifact = proj.join(sid);
+    let subagents_dir = artifact.join("subagents");
+    let tool_results_dir = artifact.join("tool-results");
+    fs::create_dir_all(&subagents_dir).expect("mkdir subagents");
+    fs::create_dir_all(&tool_results_dir).expect("mkdir tool-results");
+    fs::write(&transcript, "{}\n").expect("write");
+    fs::write(subagents_dir.join("agent-1.jsonl"), "{}\n").expect("write subagent");
+    fs::write(tool_results_dir.join("out.txt"), "ok").expect("write tool");
+
+    let roots = claude_session_roots_under(sid, Some(&transcript), &[claude_dir]).expect("roots");
+    assert!(roots.contains(&transcript));
+    assert!(roots.contains(&tool_results_dir));
+    assert!(!roots.contains(&artifact));
+    assert!(!roots.contains(&subagents_dir));
+}
+
+#[test]
+fn codex_segmented_rollouts_and_index_restore_with_newline_guard() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let codex_dir = tmp.path().join(".codex");
+    let sessions = codex_dir.join("sessions").join("2026").join("12").join("16");
+    fs::create_dir_all(&sessions).expect("mkdir");
+    let sid = "33333333-3333-4333-8333-333333333333";
+    let seg = "99999999-9999-4999-8999-999999999999";
+    let primary = sessions.join(format!("rollout-2026-12-16-{sid}.jsonl"));
+    let segment = sessions.join(format!("rollout-2026-12-16-{sid}_{seg}.jsonl.zst"));
+    fs::write(&primary, "{}\n").expect("write primary");
+    fs::write(&segment, "zst").expect("write segment");
+
+    let roots = codex_session_roots_under(Some(&primary), sid, &[codex_dir.join("sessions")])
+        .expect("codex roots");
+    assert_eq!(roots.len(), 2);
+    assert!(roots.contains(&primary));
+    assert!(roots.contains(&segment));
+
+    let index_path = codex_dir.join("session_index.jsonl");
+    let line1 = serde_json::to_string(&json!({"id": sid})).expect("json");
+    let line2 = serde_json::to_string(&json!({"id": "keep-me"})).expect("json");
+    fs::write(&index_path, format!("{line1}\n{line2}")).expect("write index without newline");
+
+    prune_codex_session_index_under(&codex_dir, sid).expect("prune");
+    fs::write(&index_path, &line2).expect("strip trailing newline");
+    let trash_dir = tmp.path().join("trash");
+    fs::create_dir_all(&trash_dir).expect("mkdir trash");
+    fs::write(trash_dir.join("codex-session-index.jsonl"), format!("{line1}\n"))
+        .expect("write backup");
+    restore_codex_session_index_under(&codex_dir, &trash_dir, sid).expect("restore index");
+    let after = fs::read_to_string(&index_path).expect("read index");
+    let lines: Vec<&str> = after.lines().collect();
+    assert_eq!(lines, vec![line2.as_str(), line1.as_str()]);
+}

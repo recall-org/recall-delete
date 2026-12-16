@@ -1,9 +1,24 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, bail};
+
+const MAX_INTERNAL_SYMLINK_HOPS: usize = 32;
+
+pub fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+}
+
+pub fn open_regular_non_symlink_file(path: &Path) -> Result<fs::File> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("refusing to read symlink or non-regular file: {}", path.display());
+    }
+    Ok(fs::File::open(path)?)
+}
 
 pub fn canonical_path_is_within(path: &Path, root: &Path) -> bool {
     let Ok(canonical_root) = fs::canonicalize(root) else {
@@ -25,46 +40,85 @@ pub fn ensure_dir_0700(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn nonexistent_target_is_within_any(target: &Path, trusted_roots: &[PathBuf]) -> bool {
-    if trusted_roots.is_empty() {
+fn path_has_normalized_components(path: &Path) -> bool {
+    if !path.is_absolute() {
         return false;
     }
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str() != path.as_os_str() {
+        return false;
+    }
+    path.components().all(|comp| {
+        matches!(comp, Component::Prefix(_) | Component::RootDir | Component::Normal(_))
+    })
+}
+
+fn resolve_canonical_non_symlink_path(path: &Path) -> Option<PathBuf> {
+    if !path_has_normalized_components(path) {
+        return None;
+    }
     let mut tail = Vec::new();
-    let mut cursor = target;
+    let mut cursor = path;
     let ancestor = loop {
         match fs::symlink_metadata(cursor) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return false;
+                    return None;
                 }
                 break cursor;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let Some(name) = cursor.file_name() else {
-                    return false;
-                };
+                let name = cursor.file_name()?;
                 let mut comps = Path::new(name).components();
                 match (comps.next(), comps.next()) {
                     (Some(Component::Normal(part)), None) => tail.push(part.to_os_string()),
-                    _ => return false,
+                    _ => return None,
                 }
-                let Some(parent) = cursor.parent() else {
-                    return false;
-                };
-                cursor = parent;
+                cursor = cursor.parent()?;
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     };
-    let Ok(mut resolved) = fs::canonicalize(ancestor) else {
-        return false;
-    };
+    let mut resolved = fs::canonicalize(ancestor).ok()?;
     for part in tail.into_iter().rev() {
         resolved.push(part);
     }
-    trusted_roots.iter().any(|root| {
-        fs::canonicalize(root).is_ok_and(|canonical_root| resolved.starts_with(&canonical_root))
-    })
+    Some(resolved)
+}
+
+fn resolve_canonical_trusted_root(root: &Path) -> Option<PathBuf> {
+    if !root.is_absolute() {
+        return None;
+    }
+    if root.components().any(|comp| matches!(comp, Component::ParentDir)) {
+        return None;
+    }
+    let normalized: PathBuf = root.components().collect();
+    resolve_canonical_non_symlink_path(&normalized)
+}
+
+pub fn resolve_nonexistent_target_within_any(
+    target: &Path,
+    trusted_roots: &[PathBuf],
+) -> Option<(PathBuf, PathBuf)> {
+    if trusted_roots.is_empty() {
+        return None;
+    }
+    let resolved_target = resolve_canonical_non_symlink_path(target)?;
+    for root in trusted_roots {
+        if let Some(resolved_root) = resolve_canonical_trusted_root(root)
+            && resolved_target != resolved_root
+            && resolved_target.starts_with(&resolved_root)
+        {
+            return Some((resolved_target, resolved_root));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub fn nonexistent_target_is_within_any(target: &Path, trusted_roots: &[PathBuf]) -> bool {
+    resolve_nonexistent_target_within_any(target, trusted_roots).is_some()
 }
 
 pub fn normalize_roots(roots: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
@@ -100,6 +154,7 @@ pub fn normalize_roots(roots: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 }
 
 pub fn move_path(source: &Path, dest: &Path) -> Result<()> {
+    validate_path_symlinks(source)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -124,68 +179,116 @@ pub fn move_path(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn normalize_lexical(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-            Component::Normal(part) => out.push(part),
-        }
+fn join_rel_parts(root: &Path, parts: &[OsString]) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for part in parts {
+        out.push(part);
     }
-    Some(out)
+    out
 }
 
-fn validate_internal_relative_symlink(
-    entry_path: &Path,
-    link_target: &Path,
+fn resolve_relative_symlink_within_root(
     session_root: &Path,
-) -> Result<PathBuf> {
+    parent_rel: &[OsString],
+    link_target: &Path,
+    hops_left: &mut usize,
+) -> Result<Vec<OsString>> {
+    if *hops_left == 0 {
+        bail!("symlink loop or excessive symlink depth in {}", session_root.display());
+    }
     if link_target.is_absolute() {
-        bail!(
-            "refusing to copy absolute symlink {} -> {}",
-            entry_path.display(),
-            link_target.display()
-        );
+        bail!("refusing to process absolute symlink -> {}", link_target.display());
     }
-    let parent = entry_path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("symlink has no parent: {}", entry_path.display()))?;
-    let canon_parent = fs::canonicalize(parent)?;
-    if !canon_parent.starts_with(session_root) {
-        bail!("symlink parent escapes session directory: {}", entry_path.display());
+    let mut cursor = parent_rel.to_vec();
+    for comp in link_target.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                bail!("refusing to process rooted symlink -> {}", link_target.display());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if cursor.pop().is_none() {
+                    bail!(
+                        "relative symlink escapes session directory {}: {}",
+                        session_root.display(),
+                        link_target.display()
+                    );
+                }
+            }
+            Component::Normal(part) => {
+                cursor.push(part.to_os_string());
+                let disk_path = join_rel_parts(session_root, &cursor);
+                match fs::symlink_metadata(&disk_path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if *hops_left == 0 {
+                            bail!(
+                                "symlink loop or excessive symlink depth in {}",
+                                session_root.display()
+                            );
+                        }
+                        *hops_left -= 1;
+                        let next_target = fs::read_link(&disk_path)?;
+                        cursor.pop();
+                        cursor = resolve_relative_symlink_within_root(
+                            session_root,
+                            &cursor,
+                            &next_target,
+                            hops_left,
+                        )?;
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
     }
-    let joined = canon_parent.join(link_target);
-    let lexical = normalize_lexical(&joined).ok_or_else(|| {
-        anyhow::anyhow!(
-            "relative symlink escapes session directory: {} -> {}",
-            entry_path.display(),
-            link_target.display()
-        )
-    })?;
-    if !lexical.starts_with(session_root) {
-        bail!(
-            "relative symlink escapes session directory: {} -> {}",
-            entry_path.display(),
-            link_target.display()
-        );
+    Ok(cursor)
+}
+
+pub fn validate_path_symlinks(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        bail!("refusing to process symlinked session path: {}", path.display());
     }
-    if let Ok(canon_target) = fs::canonicalize(&joined)
-        && !canon_target.starts_with(session_root)
-    {
-        bail!(
-            "resolved symlink escapes session directory: {} -> {}",
-            entry_path.display(),
-            link_target.display()
-        );
+    if metadata.is_file() {
+        return Ok(());
     }
-    Ok(lexical)
+    if metadata.is_dir() {
+        let canon_root = fs::canonicalize(path)?;
+        return validate_dir_symlinks_within(path, &[], &canon_root);
+    }
+    bail!("unsupported session path type: {}", path.display())
+}
+
+fn validate_dir_symlinks_within(
+    dir: &Path,
+    rel_dir: &[OsString],
+    session_root: &Path,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path)?;
+        if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(&entry_path)?;
+            let mut hops_left = MAX_INTERNAL_SYMLINK_HOPS;
+            resolve_relative_symlink_within_root(
+                session_root,
+                rel_dir,
+                &link_target,
+                &mut hops_left,
+            )?;
+        } else if meta.is_file() {
+        } else if meta.is_dir() {
+            let mut next_rel = rel_dir.to_vec();
+            next_rel.push(entry.file_name());
+            validate_dir_symlinks_within(&entry_path, &next_rel, session_root)?;
+        } else {
+            bail!("unsupported session path type: {}", entry_path.display());
+        }
+    }
+    Ok(())
 }
 
 fn create_relative_symlink(link_target: &Path, dest: &Path, resolved_source: &Path) -> Result<()> {
@@ -229,27 +332,41 @@ pub fn copy_path(source: &Path, dest: &Path) -> Result<()> {
     }
     if metadata.is_dir() {
         let canon_root = fs::canonicalize(source)?;
-        return copy_dir_within(source, dest, &canon_root);
+        return copy_dir_within(source, dest, &[], &canon_root);
     }
     bail!("unsupported session path type: {}", source.display())
 }
 
-fn copy_dir_within(source: &Path, dest: &Path, session_root: &Path) -> Result<()> {
+fn copy_dir_within(
+    source: &Path,
+    dest: &Path,
+    rel_dir: &[OsString],
+    session_root: &Path,
+) -> Result<()> {
     fs::create_dir_all(dest)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let entry_path = entry.path();
-        let entry_dest = dest.join(entry.file_name());
+        let entry_name = entry.file_name();
+        let entry_dest = dest.join(&entry_name);
         let meta = fs::symlink_metadata(&entry_path)?;
         if meta.file_type().is_symlink() {
             let link_target = fs::read_link(&entry_path)?;
-            let resolved =
-                validate_internal_relative_symlink(&entry_path, &link_target, session_root)?;
-            create_relative_symlink(&link_target, &entry_dest, &resolved)?;
+            let mut hops_left = MAX_INTERNAL_SYMLINK_HOPS;
+            let resolved_rel = resolve_relative_symlink_within_root(
+                session_root,
+                rel_dir,
+                &link_target,
+                &mut hops_left,
+            )?;
+            let resolved_source = join_rel_parts(session_root, &resolved_rel);
+            create_relative_symlink(&link_target, &entry_dest, &resolved_source)?;
         } else if meta.is_file() {
             fs::copy(&entry_path, &entry_dest)?;
         } else if meta.is_dir() {
-            copy_dir_within(&entry_path, &entry_dest, session_root)?;
+            let mut next_rel = rel_dir.to_vec();
+            next_rel.push(entry_name);
+            copy_dir_within(&entry_path, &entry_dest, &next_rel, session_root)?;
         } else {
             bail!("unsupported session path type: {}", entry_path.display());
         }
