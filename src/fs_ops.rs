@@ -86,18 +86,39 @@ fn resolve_canonical_non_symlink_path(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-pub fn nonexistent_target_is_within_any(target: &Path, trusted_roots: &[PathBuf]) -> bool {
-    if trusted_roots.is_empty() {
-        return false;
+fn resolve_canonical_trusted_root(root: &Path) -> Option<PathBuf> {
+    if !root.is_absolute() {
+        return None;
     }
-    let Some(resolved_target) = resolve_canonical_non_symlink_path(target) else {
-        return false;
-    };
-    trusted_roots.iter().any(|root| {
-        resolve_canonical_non_symlink_path(root).is_some_and(|resolved_root| {
-            resolved_target != resolved_root && resolved_target.starts_with(&resolved_root)
-        })
-    })
+    if root.components().any(|comp| matches!(comp, Component::ParentDir)) {
+        return None;
+    }
+    let normalized: PathBuf = root.components().collect();
+    resolve_canonical_non_symlink_path(&normalized)
+}
+
+pub fn resolve_nonexistent_target_within_any(
+    target: &Path,
+    trusted_roots: &[PathBuf],
+) -> Option<(PathBuf, PathBuf)> {
+    if trusted_roots.is_empty() {
+        return None;
+    }
+    let resolved_target = resolve_canonical_non_symlink_path(target)?;
+    for root in trusted_roots {
+        if let Some(resolved_root) = resolve_canonical_trusted_root(root)
+            && resolved_target != resolved_root
+            && resolved_target.starts_with(&resolved_root)
+        {
+            return Some((resolved_target, resolved_root));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub fn nonexistent_target_is_within_any(target: &Path, trusted_roots: &[PathBuf]) -> bool {
+    resolve_nonexistent_target_within_any(target, trusted_roots).is_some()
 }
 
 pub fn normalize_roots(roots: Vec<PathBuf>) -> Result<Vec<PathBuf>> {

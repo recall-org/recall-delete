@@ -1,17 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use walkdir::WalkDir;
 
 use super::{
     BackupKind, RestoreResult, TrashEntry, TrashManifest, list_trash, trash_path_for_root,
 };
 use crate::adapters;
 use crate::fs_ops::{
-    copy_path, is_regular_non_symlink_file, nonexistent_target_is_within_any,
-    open_regular_non_symlink_file, remove_path,
+    copy_path, is_regular_non_symlink_file, open_regular_non_symlink_file, remove_path,
+    resolve_nonexistent_target_within_any,
 };
 use crate::recall_cli::{RecallCli, UnforgetOutcome};
 
@@ -113,6 +114,60 @@ fn parse_and_validate_original_paths(raw_paths: &[String]) -> Result<Vec<PathBuf
     Ok(paths)
 }
 
+fn path_has_memory_component(path: &Path) -> bool {
+    path.components()
+        .any(|comp| comp.as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case("memory")))
+}
+
+fn validate_restore_target_within_roots(
+    source: &str,
+    original: &Path,
+    backup: &Path,
+    trusted_roots: &[PathBuf],
+) -> Result<()> {
+    let Some((resolved_target, resolved_root)) =
+        resolve_nonexistent_target_within_any(original, trusted_roots)
+    else {
+        bail!(
+            "refusing to restore {} outside trusted roots for source {}",
+            original.display(),
+            source
+        );
+    };
+    if source == "claude-code" {
+        let rel = resolved_target.strip_prefix(&resolved_root).unwrap_or(&resolved_target);
+        if path_has_memory_component(rel) {
+            bail!(
+                "refusing to restore {} into protected Claude memory directory",
+                original.display()
+            );
+        }
+        if resolved_root.file_name().and_then(|name| name.to_str()) == Some("projects") {
+            if rel.components().count() < 2 {
+                bail!(
+                    "refusing to restore {} directly under Claude projects root",
+                    original.display()
+                );
+            }
+            if fs::symlink_metadata(backup).is_ok_and(|meta| meta.is_dir()) {
+                for item in WalkDir::new(backup).follow_links(false) {
+                    let item = item.with_context(|| {
+                        format!("failed to inspect Claude backup directory {}", backup.display())
+                    })?;
+                    let sub_rel = item.path().strip_prefix(backup).unwrap_or(item.path());
+                    if path_has_memory_component(sub_rel) {
+                        bail!(
+                            "refusing to restore backup containing protected Claude memory path: {}",
+                            item.path().display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn restore_single_entry_with_roots(
     cli: &RecallCli,
     entry: &TrashEntry,
@@ -134,21 +189,7 @@ pub fn restore_single_entry_with_roots(
         if backup_meta.file_type().is_symlink() {
             bail!("refusing to restore symlinked backup path: {}", backup.display());
         }
-        if manifest.source == "claude-code"
-            && original.components().any(|comp| comp.as_os_str() == "memory")
-        {
-            bail!(
-                "refusing to restore {} into protected Claude memory directory",
-                original.display()
-            );
-        }
-        if !nonexistent_target_is_within_any(original, trusted_roots) {
-            bail!(
-                "refusing to restore {} outside trusted roots for source {}",
-                original.display(),
-                manifest.source
-            );
-        }
+        validate_restore_target_within_roots(&manifest.source, original, &backup, trusted_roots)?;
         match fs::symlink_metadata(original) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Ok(_) => {
@@ -198,23 +239,13 @@ pub fn restore_single_entry_with_roots(
     let mut copied: Vec<PathBuf> = Vec::new();
     for (index, original) in originals.iter().enumerate() {
         let backup = trash_path_for_root(&entry.dir, index, original);
-        if manifest.source == "claude-code"
-            && original.components().any(|comp| comp.as_os_str() == "memory")
+        if let Err(error) =
+            validate_restore_target_within_roots(&manifest.source, original, &backup, trusted_roots)
         {
-            bail!(
-                "refusing to restore {} into protected Claude memory directory",
-                original.display()
-            );
-        }
-        if !nonexistent_target_is_within_any(original, trusted_roots) {
             for restored in copied.iter().rev() {
                 let _ = remove_path(restored);
             }
-            bail!(
-                "refusing to restore {} outside trusted roots for source {}",
-                original.display(),
-                manifest.source
-            );
+            return Err(error);
         }
         match fs::symlink_metadata(original) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

@@ -360,4 +360,108 @@ fn sec_f1_f2_f3_trailing_slash_symlink_dag_and_claude_memory_blocked() {
             .expect("dag link");
     }
     assert!(copy_path(&dag_dir, &tmp.path().join("dag-dst")).is_err());
+
+    let trailing_root = std::path::PathBuf::from(format!("{}/", projects.display()));
+    assert!(nonexistent_target_is_within_any(
+        &projects.join("demo").join("ok.jsonl"),
+        &[trailing_root]
+    ));
+
+    let mem_case_target = projects.join("demo").join("Memory").join("pwn.md");
+    let trash_case = tmp.path().join("trash-mem-case");
+    fs::create_dir_all(&trash_case).expect("mkdir trash-case");
+    fs::write(trash_path_for_root(&trash_case, 0, &mem_case_target), "bad").expect("write");
+    write_manifest(
+        &mem_session,
+        std::slice::from_ref(&mem_case_target),
+        &trash_case,
+        6002,
+        None,
+        None,
+        None,
+        0,
+        BackupKind::AlreadyForgotten,
+    )
+    .expect("manifest");
+    let entry_case = TrashEntry {
+        name: "trash-mem-case".to_string(),
+        recall_session_id: "forgotten:claude-code:m1".to_string(),
+        source: "claude-code".to_string(),
+        source_id: "m1".to_string(),
+        deleted_at_ms: 6002,
+        dir: trash_case,
+        parent_session_id: None,
+        batch_id: None,
+        depth: 0,
+        backup_kind: BackupKind::AlreadyForgotten,
+    };
+    assert!(restore_single_entry_with_roots(&cli, &entry_case, &claude_roots).is_err());
+
+    let proj_dir_target = projects.join("new-proj");
+    let trash_proj_dir = tmp.path().join("trash-proj-dir");
+    let proj_backup = trash_path_for_root(&trash_proj_dir, 0, &proj_dir_target);
+    fs::create_dir_all(proj_backup.join("memory")).expect("mkdir proj backup memory");
+    fs::write(proj_backup.join("memory").join("MEMORY.md"), "bad").expect("write");
+    write_manifest(
+        &mem_session,
+        std::slice::from_ref(&proj_dir_target),
+        &trash_proj_dir,
+        6003,
+        None,
+        None,
+        None,
+        0,
+        BackupKind::AlreadyForgotten,
+    )
+    .expect("manifest");
+    let entry_proj_dir = TrashEntry {
+        name: "trash-proj-dir".to_string(),
+        recall_session_id: "forgotten:claude-code:m1".to_string(),
+        source: "claude-code".to_string(),
+        source_id: "m1".to_string(),
+        deleted_at_ms: 6003,
+        dir: trash_proj_dir,
+        parent_session_id: None,
+        batch_id: None,
+        depth: 0,
+        backup_kind: BackupKind::AlreadyForgotten,
+    };
+    assert!(restore_single_entry_with_roots(&cli, &entry_proj_dir, &claude_roots).is_err());
+    assert!(!proj_dir_target.exists());
+
+    let ancestor_mem_claude = tmp.path().join("memory").join(".claude");
+    let ancestor_mem_proj = ancestor_mem_claude.join("projects").join("demo");
+    fs::create_dir_all(&ancestor_mem_proj).expect("mkdir ancestor mem");
+    let ancestor_roots = claude_trusted_roots_under(std::slice::from_ref(&ancestor_mem_claude));
+    let legit_target = ancestor_mem_proj.join("legit.jsonl");
+    let trash_legit = tmp.path().join("trash-legit");
+    fs::create_dir_all(&trash_legit).expect("mkdir trash-legit");
+    fs::write(trash_path_for_root(&trash_legit, 0, &legit_target), "{}\n").expect("write");
+    write_manifest(
+        &mem_session,
+        std::slice::from_ref(&legit_target),
+        &trash_legit,
+        6004,
+        None,
+        None,
+        None,
+        0,
+        BackupKind::AlreadyForgotten,
+    )
+    .expect("manifest");
+    let entry_legit = TrashEntry {
+        name: "trash-legit".to_string(),
+        recall_session_id: "forgotten:claude-code:m1".to_string(),
+        source: "claude-code".to_string(),
+        source_id: "m1".to_string(),
+        deleted_at_ms: 6004,
+        dir: trash_legit,
+        parent_session_id: None,
+        batch_id: None,
+        depth: 0,
+        backup_kind: BackupKind::AlreadyForgotten,
+    };
+    restore_single_entry_with_roots(&cli, &entry_legit, &ancestor_roots)
+        .expect("ancestor memory dir should allow legit restore");
+    assert!(legit_target.is_file());
 }
