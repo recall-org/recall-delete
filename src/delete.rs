@@ -1,15 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::adapters::{self, NativeCommand};
 use crate::fs_ops::remove_path;
-use crate::recall_cli::{RecallCli, SessionInfo};
-use crate::trash::{self, TrashMove};
+use crate::recall_cli::{ForgottenNativeEntry, RecallCli, SessionInfo};
+use crate::trash::{self, BackupKind, TrashMove};
 
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
@@ -63,6 +63,116 @@ pub struct DeleteResult {
     pub batch_id: Option<String>,
 }
 
+pub fn filter_forgotten_entries(
+    entries: Vec<ForgottenNativeEntry>,
+    source: Option<&str>,
+    source_id: Option<&str>,
+) -> Result<Vec<TargetEntry>> {
+    if source_id.is_some() && source.is_none() {
+        bail!("--forgotten with --source-id requires --source");
+    }
+    let mut targets = Vec::new();
+    for entry in entries {
+        if let Some(expected_source) = source
+            && entry.source != expected_source
+        {
+            continue;
+        }
+        if let Some(expected_sid) = source_id
+            && entry.source_id != expected_sid
+        {
+            continue;
+        }
+        targets.push(TargetEntry {
+            session: SessionInfo {
+                id: format!("forgotten:{}:{}", entry.source, entry.source_id),
+                source: entry.source,
+                source_id: entry.source_id,
+                title: String::new(),
+                is_import: false,
+                native_bound: true,
+                source_file_path: None,
+                children: Vec::new(),
+            },
+            parent_session_id: None,
+            depth: 0,
+            already_forgotten: true,
+        });
+    }
+    Ok(targets)
+}
+
+pub fn expand_targets_with_loader<F>(
+    seeds: Vec<SessionInfo>,
+    include_children: bool,
+    mut load_by_id: F,
+) -> Result<Vec<TargetEntry>>
+where
+    F: FnMut(&str) -> Result<SessionInfo>,
+{
+    let mut by_id: HashMap<String, TargetEntry> = HashMap::new();
+    let mut order_seen: Vec<String> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(SessionInfo, usize)> = VecDeque::new();
+
+    for seed in seeds {
+        let seed_id = seed.id.clone();
+        if visited.insert(seed_id.clone()) {
+            order_seen.push(seed_id.clone());
+            by_id.insert(
+                seed_id.clone(),
+                TargetEntry {
+                    session: seed.clone(),
+                    parent_session_id: None,
+                    depth: 0,
+                    already_forgotten: false,
+                },
+            );
+            if include_children {
+                queue.push_back((seed, 0));
+            }
+        }
+    }
+
+    while let Some((current, current_depth)) = queue.pop_front() {
+        let parent_id = current.id.clone();
+        for child in &current.children {
+            let next_depth = current_depth + 1;
+            if !visited.insert(child.id.clone()) {
+                continue;
+            }
+            match load_by_id(&child.id) {
+                Ok(child_info) => {
+                    order_seen.push(child.id.clone());
+                    by_id.insert(
+                        child.id.clone(),
+                        TargetEntry {
+                            session: child_info.clone(),
+                            parent_session_id: Some(parent_id.clone()),
+                            depth: next_depth,
+                            already_forgotten: false,
+                        },
+                    );
+                    queue.push_back((child_info, next_depth));
+                }
+                Err(error) => {
+                    eprintln!("warning: skipping unreadable child session {}: {error}", child.id);
+                }
+            }
+        }
+    }
+
+    let index_map: HashMap<String, usize> =
+        order_seen.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
+    let mut targets: Vec<TargetEntry> = by_id.into_values().collect();
+    targets.sort_by(|a, b| {
+        b.depth
+            .cmp(&a.depth)
+            .then_with(|| index_map.get(&a.session.id).cmp(&index_map.get(&b.session.id)))
+    });
+    Ok(targets)
+}
+
 pub fn resolve_targets(
     cli: &RecallCli,
     ids: &[String],
@@ -72,26 +182,14 @@ pub fn resolve_targets(
     include_children: bool,
 ) -> Result<Vec<TargetEntry>> {
     if forgotten {
-        let entries = cli.list_forgotten(source)?;
-        let mut targets = Vec::new();
-        for entry in entries {
-            targets.push(TargetEntry {
-                session: SessionInfo {
-                    id: format!("forgotten:{}:{}", entry.source, entry.source_id),
-                    source: entry.source,
-                    source_id: entry.source_id,
-                    title: String::new(),
-                    is_import: false,
-                    native_bound: true,
-                    source_file_path: None,
-                    children: Vec::new(),
-                },
-                parent_session_id: None,
-                depth: 0,
-                already_forgotten: true,
-            });
+        if !ids.is_empty() {
+            bail!("--forgotten cannot be combined with --id or --ids-file");
         }
-        return Ok(targets);
+        if source_id.is_some() && source.is_none() {
+            bail!("--forgotten with --source-id requires --source");
+        }
+        let entries = cli.list_forgotten(source)?;
+        return filter_forgotten_entries(entries, source, source_id);
     }
 
     let mut seeds = Vec::new();
@@ -118,77 +216,14 @@ pub fn resolve_targets(
         );
     }
 
-    let mut by_id: HashMap<String, TargetEntry> = HashMap::new();
-    let mut order_seen: Vec<String> = Vec::new();
-    let mut visited: HashSet<String> = HashSet::new();
-
-    for seed in seeds {
-        let seed_id = seed.id.clone();
-        if visited.insert(seed_id.clone()) {
-            order_seen.push(seed_id.clone());
-            by_id.insert(
-                seed_id.clone(),
-                TargetEntry {
-                    session: seed.clone(),
-                    parent_session_id: None,
-                    depth: 0,
-                    already_forgotten: false,
-                },
-            );
-        }
-        if include_children {
-            for child in &seed.children {
-                if !visited.insert(child.id.clone()) {
-                    if let Some(existing) = by_id.get_mut(&child.id) {
-                        if child.depth > existing.depth {
-                            existing.depth = child.depth;
-                        }
-                        if existing.parent_session_id.is_none() {
-                            existing.parent_session_id =
-                                child.parent_id.clone().or_else(|| Some(seed_id.clone()));
-                        }
-                    }
-                    continue;
-                }
-                match cli.show_by_id(&child.id) {
-                    Ok(child_info) => {
-                        order_seen.push(child.id.clone());
-                        by_id.insert(
-                            child.id.clone(),
-                            TargetEntry {
-                                session: child_info,
-                                parent_session_id: child
-                                    .parent_id
-                                    .clone()
-                                    .or_else(|| Some(seed_id.clone())),
-                                depth: child.depth.max(1),
-                                already_forgotten: false,
-                            },
-                        );
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "warning: skipping unreadable child session {}: {error}",
-                            child.id
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    let index_map: HashMap<String, usize> =
-        order_seen.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
-    let mut targets: Vec<TargetEntry> = by_id.into_values().collect();
-    targets.sort_by(|a, b| {
-        b.depth
-            .cmp(&a.depth)
-            .then_with(|| index_map.get(&a.session.id).cmp(&index_map.get(&b.session.id)))
-    });
-    Ok(targets)
+    expand_targets_with_loader(seeds, include_children, |id| cli.show_by_id(id))
 }
 
-pub fn plan_session(session: &SessionInfo, mode: DeleteMode) -> Result<DeletePlan> {
+pub fn plan_session(
+    session: &SessionInfo,
+    mode: DeleteMode,
+    include_children: bool,
+) -> Result<DeletePlan> {
     if mode == DeleteMode::IndexOnly || session.is_import || !session.native_bound {
         return Ok(DeletePlan {
             mode: DeleteMode::IndexOnly,
@@ -198,7 +233,15 @@ pub fn plan_session(session: &SessionInfo, mode: DeleteMode) -> Result<DeletePla
         });
     }
 
-    let native_command = adapters::delete_command_for(&session.source, &session.source_id);
+    if !include_children && session.source == "opencode" && !session.children.is_empty() {
+        bail!(
+            "refusing --no-children for OpenCode session {} because `opencode session delete` deletes {} child session(s) natively",
+            session.id,
+            session.children.len()
+        );
+    }
+
+    let native_command = adapters::delete_command_for(&session.source, &session.source_id)?;
     let native_roots = adapters::native_roots_for_session(session)?;
     let native_already_missing =
         native_roots.is_empty() && adapters::native_absence_confirmed(session)?;
@@ -226,25 +269,62 @@ pub fn plan_session(session: &SessionInfo, mode: DeleteMode) -> Result<DeletePla
     Ok(DeletePlan { mode, native_roots, native_command, native_already_missing })
 }
 
+fn check_overlapping_plans(planned: &[(&TargetEntry, DeletePlan)]) -> Result<()> {
+    let mut seen: Vec<(PathBuf, String)> = Vec::new();
+    for (target, plan) in planned {
+        for root in &plan.native_roots {
+            let canon = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            for (existing_path, existing_id) in &seen {
+                if canon == *existing_path
+                    || canon.starts_with(existing_path)
+                    || existing_path.starts_with(&canon)
+                {
+                    bail!(
+                        "overlapping native deletion paths between {} and {}: {} vs {}",
+                        existing_id,
+                        target.session.id,
+                        existing_path.display(),
+                        canon.display()
+                    );
+                }
+            }
+            seen.push((canon, target.session.id.clone()));
+        }
+    }
+    Ok(())
+}
+
 pub fn execute_batch(
     cli: &RecallCli,
     targets: &[TargetEntry],
     mode: DeleteMode,
+    include_children: bool,
     dry_run: bool,
 ) -> Result<Vec<DeleteResult>> {
-    let batch_id = if targets.len() > 1 { Some(format!("batch-{}", now_ms())) } else { None };
-
-    let mut results = Vec::with_capacity(targets.len());
+    let mut planned: Vec<(&TargetEntry, DeletePlan)> = Vec::with_capacity(targets.len());
     for target in targets {
         if target.already_forgotten {
-            let native_roots = adapters::native_roots_for_session(&target.session)?;
             let native_command =
-                adapters::delete_command_for(&target.session.source, &target.session.source_id);
+                adapters::delete_command_for(&target.session.source, &target.session.source_id)?;
+            let native_roots = adapters::native_roots_for_session(&target.session)?;
             if native_roots.is_empty() && native_command.is_none() {
+                eprintln!(
+                    "skipping forgotten {} {}: no local native files found",
+                    target.session.source, target.session.source_id
+                );
                 continue;
             }
         }
-        let plan = plan_session(&target.session, mode)?;
+        let plan = plan_session(&target.session, mode, include_children)?;
+        planned.push((target, plan));
+    }
+
+    check_overlapping_plans(&planned)?;
+
+    let batch_id = if planned.len() > 1 { Some(format!("batch-{}", now_ms())) } else { None };
+
+    let mut results = Vec::with_capacity(planned.len());
+    for (target, plan) in planned {
         let res = execute_one(cli, target, &plan, dry_run, batch_id.clone())?;
         results.push(res);
     }
@@ -301,6 +381,14 @@ fn execute_one(
         });
     }
 
+    let backup_kind = if session.source == "opencode" {
+        BackupKind::Opencode
+    } else if target.already_forgotten {
+        BackupKind::AlreadyForgotten
+    } else {
+        BackupKind::Normal
+    };
+
     let prepared_trash = if plan.mode == DeleteMode::Trash {
         let deleted_at_ms = now_ms();
         let dir = trash::new_trash_dir(session, deleted_at_ms)?;
@@ -312,6 +400,8 @@ fn execute_one(
             native_command_str.clone(),
             target.parent_session_id.clone(),
             batch_id.clone(),
+            target.depth,
+            backup_kind,
         )
         .and_then(|()| {
             if !target.already_forgotten {
@@ -338,6 +428,8 @@ fn execute_one(
 
     let mut moved_trash: Option<TrashMove> = None;
     let mut trash_dir_out: Option<String> = None;
+    let mut native_command_started = false;
+    let mut rollback_failed = false;
 
     let native_op: Result<()> = (|| {
         if plan.native_already_missing {
@@ -356,6 +448,7 @@ fn execute_one(
                 }
                 trash_dir_out = Some(dir.to_string_lossy().into_owned());
             }
+            native_command_started = true;
             match command.run() {
                 Ok(()) => {}
                 Err(error) if session.source == "codex" => {
@@ -366,7 +459,7 @@ fn execute_one(
                 Err(error) => return Err(error),
             }
             for root in &plan.native_roots {
-                if root.exists() {
+                if fs::symlink_metadata(root).is_ok() {
                     if session.source == "codex" {
                         remove_path(root).with_context(|| {
                             format!(
@@ -389,10 +482,17 @@ fn execute_one(
         }
 
         if let Some(dir) = &prepared_trash {
-            let moved = trash::move_roots_to_trash(&plan.native_roots, dir)?;
-            trash_dir_out = Some(dir.to_string_lossy().into_owned());
-            moved_trash = Some(moved);
-            return Ok(());
+            match trash::move_roots_to_trash(&plan.native_roots, dir) {
+                Ok(moved) => {
+                    trash_dir_out = Some(dir.to_string_lossy().into_owned());
+                    moved_trash = Some(moved);
+                    return Ok(());
+                }
+                Err(move_err) => {
+                    rollback_failed = move_err.rollback_failed;
+                    return Err(move_err.error);
+                }
+            }
         }
 
         for root in &plan.native_roots {
@@ -404,8 +504,21 @@ fn execute_one(
 
     if let Err(error) = native_op {
         if let Some(moved) = &moved_trash {
-            let _ = trash::rollback_trash_move(moved);
-        } else if let Some(dir) = &prepared_trash {
+            if let Err(rb_err) = trash::rollback_trash_move(moved) {
+                return Err(anyhow::anyhow!(
+                    "{error}; rollback failed: {rb_err}; preserved trash backup at {}",
+                    moved.dir.display()
+                ));
+            }
+            return Err(error);
+        }
+        if let Some(dir) = &prepared_trash {
+            if native_command_started || rollback_failed {
+                return Err(anyhow::anyhow!(
+                    "{error}; preserved trash backup at {}",
+                    dir.display()
+                ));
+            }
             let _ = fs::remove_dir_all(dir);
         }
         return Err(error);
@@ -415,7 +528,16 @@ fn execute_one(
         && let Err(error) = cli.forget_ids(std::slice::from_ref(&session.id))
     {
         if let Some(moved) = &moved_trash {
-            let _ = trash::rollback_trash_move(moved);
+            if let Err(rb_err) = trash::rollback_trash_move(moved) {
+                return Err(anyhow::anyhow!(
+                    "{error}; rollback failed: {rb_err}; preserved trash backup at {}",
+                    moved.dir.display()
+                ));
+            }
+            return Err(error);
+        }
+        if let Some(dir) = &prepared_trash {
+            return Err(anyhow::anyhow!("{error}; preserved trash backup at {}", dir.display()));
         }
         return Err(error);
     }

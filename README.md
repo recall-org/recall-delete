@@ -2,7 +2,7 @@
 
 Official session delete and trash extension for [Recall](https://github.com/samzong/Recall).
 
-This repository is initialized as the extension host for source-native session deletion and trash management. Recall Core stays read-only toward external coding agent storage, while `recall-delete` owns source-file deletion, trash staging, and restore workflows.
+This repository hosts source-native session deletion and trash management. Recall Core stays read-only toward external coding agent storage, while `recall-delete` owns source-file deletion, trash staging, and restore workflows.
 
 ## Invocation from Recall Core
 
@@ -13,14 +13,22 @@ Once installed with `recall ext install delete`, Recall Core forwards these comm
 
 Users can also invoke `recall delete ...` through standard Recall extension dispatch.
 
+## Commands
+
+- `recall-delete delete [--id <id>...] [--ids-file <path>] [--source <src> --source-id <sid>] [--forgotten [--source <src> [--source-id <sid>]]] [--no-children] [--permanent | --index-only] [--dry-run] [--format text|json]`
+- `recall-delete trash list [--format text|json]`
+- `recall-delete trash restore <entry> [--batch] [--format text|json]`
+- `recall-delete trash purge <entry> --yes [--format text|json]`
+- `recall-delete trash empty --yes [--format text|json]`
+
 ## Recall Core CLI Protocol
 
-All index reads and writes must go through `RECALL_BIN`. Do not open `recall.db` directly.
+All index reads and writes go through `RECALL_BIN`. `recall-delete` never opens `recall.db` directly and requires Recall `1.1.0-rc.3` or later (`protocol = 2`, `min_recall = "1.1.0-rc.3"`).
 
 1. **Inspect sessions before deleting**
    - `RECALL_BIN session show --id <id> --format json`
    - `RECALL_BIN session list --project all --format json`
-   - Check `session.native_bound` and `session.is_import`. Only delete local native agent files when `native_bound` is `true` and `is_import` is `false`.
+   - Requires explicit boolean `session.native_bound` and `session.is_import`. Only deletes local native agent files when `native_bound` is `true` and `is_import` is `false`.
 2. **Export a backup before removing a session**
    - `RECALL_BIN session export --id <id> --format jsonl --output <trash-record.jsonl>`
    - Export schema v7 records preserve messages, usage, events, topology, and `local_only` team retraction state.
@@ -29,13 +37,12 @@ All index reads and writes must go through `RECALL_BIN`. Do not open `recall.db`
    - Purges the local index row and writes `ignored_native_sessions` and/or `ignored_sync_ids` tombstones so `recall sync`, `recall sync --session`, `recall import`, and `recall remote sync` do not re-add the session.
    - `RECALL_BIN session forget --list --format json` lists current forgotten tombstones.
 4. **Restore from trash**
-   - Move any trashed native source files back to their original paths first.
-   - Call `RECALL_BIN session unforget --restore-from <trash-record.jsonl> --format json`.
-   - Recall Core attempts a controlled native single-session scan first (`restored_mode: "native"`, bypassing `sync_window`), and falls back to an index-only restore (`restored_mode: "index_only"`) when native files are absent, preserving the original session id, remote sync identities, and `local_only` retraction state.
+   - Confines restore destinations to trusted source roots, verifies all expected backups exist, and copies trashed native source files back before removing the trash entry.
+   - Calls `RECALL_BIN session unforget --restore-from <trash-record.jsonl> --format json` for normal entries (and preserves tombstones by default for `already_forgotten` entries).
 
 ## Status
 
-This repository currently contains the `0.1.0` extension skeleton, manifest contract, CI gate, and 5-target release workflow. Source-adapter deletion and trash storage implementation will be contributed next.
+Implements the protocol-v2 `delete` and `trash` CLI (`list`, `restore`, `purge`, `empty`), recursive parent-subagent cascade handling, trusted-root file adapters (`claude-code`, `codex`, `pi`, `omp`, `droid`, `opencode`, `gemini-cli`, `antigravity`, `antigravity-cli`, `cline`, `roo`, `deepseek-harness`, `kimi-code`), and `min_recall = "1.1.0-rc.3"`.
 
 ## License
 

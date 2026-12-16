@@ -200,54 +200,26 @@ pub fn parse_session_show(value: &Value) -> Result<SessionInfo> {
         .ok_or_else(|| anyhow::anyhow!("missing session.source_id"))?
         .to_string();
     let title = session.get("title").and_then(Value::as_str).unwrap_or_default().to_string();
-    let is_import = session.get("is_import").and_then(Value::as_bool).unwrap_or(false);
-    let native_bound = session.get("native_bound").and_then(Value::as_bool).unwrap_or(!is_import);
+    let is_import = session.get("is_import").and_then(Value::as_bool).ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing or invalid boolean session.is_import; upgrade Recall to 1.1.0-rc.3 or later"
+        )
+    })?;
+    let native_bound = session.get("native_bound").and_then(Value::as_bool).ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing or invalid boolean session.native_bound; upgrade Recall to 1.1.0-rc.3 or later"
+        )
+    })?;
 
-    let source_file_path =
-        session.get("source_file_path").and_then(Value::as_str).map(str::to_string).or_else(|| {
-            session.get("locations").and_then(Value::as_array).and_then(|locs| {
-                locs.iter().find_map(|loc| {
-                    loc.get("source_file_path")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-            })
-        });
+    let source_file_path = session
+        .get("source_file_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let mut children = Vec::new();
     let mut seen = HashSet::new();
     seen.insert(id.clone());
-
-    if let Some(related) = value.get("related").and_then(Value::as_array) {
-        for item in related {
-            let depth = item.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if depth == 0 {
-                continue;
-            }
-            let Some(cid) = item.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if !seen.insert(cid.to_string()) {
-                continue;
-            }
-            let csource =
-                item.get("source").and_then(Value::as_str).unwrap_or(source.as_str()).to_string();
-            let csource_id =
-                item.get("source_id").and_then(Value::as_str).unwrap_or_default().to_string();
-            let parent_id = item.get("parent_id").and_then(Value::as_str).map(str::to_string);
-            let relation =
-                item.get("relation").and_then(Value::as_str).unwrap_or("subagent").to_string();
-            children.push(ChildSessionRef {
-                id: cid.to_string(),
-                source: csource,
-                source_id: csource_id,
-                parent_id,
-                depth,
-                relation,
-            });
-        }
-    }
 
     if let Some(topo_children) =
         session.get("topology").and_then(|t| t.get("children")).and_then(Value::as_array)
@@ -264,7 +236,7 @@ pub fn parse_session_show(value: &Value) -> Result<SessionInfo> {
             let csource_id =
                 item.get("source_id").and_then(Value::as_str).unwrap_or_default().to_string();
             let relation =
-                item.get("relation").and_then(Value::as_str).unwrap_or("subagent").to_string();
+                item.get("relation").and_then(Value::as_str).unwrap_or("spawn").to_string();
             children.push(ChildSessionRef {
                 id: cid.to_string(),
                 source: csource,
@@ -276,7 +248,7 @@ pub fn parse_session_show(value: &Value) -> Result<SessionInfo> {
         }
     }
 
-    children.sort_by(|a, b| b.depth.cmp(&a.depth).then_with(|| a.id.cmp(&b.id)));
+    children.sort_by(|a, b| a.id.cmp(&b.id));
 
     Ok(SessionInfo {
         id,
