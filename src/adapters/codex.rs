@@ -137,9 +137,12 @@ pub fn codex_session_roots_under(
 }
 
 pub(super) fn codex_native_absence_confirmed(session: &SessionInfo) -> Result<bool> {
-    let session_dirs = resolve_codex_session_dirs()?;
-    if uuid::Uuid::try_parse(&session.source_id).is_err() || session_dirs.is_empty() {
+    if uuid::Uuid::try_parse(&session.source_id).is_err() {
         return Ok(false);
+    }
+    let session_dirs = resolve_codex_session_dirs()?;
+    if session_dirs.is_empty() {
+        return Ok(session.source_file_path.is_none() && resolve_codex_dir()?.is_some());
     }
     let indexed_ok = session
         .source_file_path

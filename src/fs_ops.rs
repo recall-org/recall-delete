@@ -40,8 +40,21 @@ pub fn ensure_dir_0700(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_canonical_non_symlink_path(path: &Path) -> Option<PathBuf> {
+fn path_has_normalized_components(path: &Path) -> bool {
     if !path.is_absolute() {
+        return false;
+    }
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str() != path.as_os_str() {
+        return false;
+    }
+    path.components().all(|comp| {
+        matches!(comp, Component::Prefix(_) | Component::RootDir | Component::Normal(_))
+    })
+}
+
+fn resolve_canonical_non_symlink_path(path: &Path) -> Option<PathBuf> {
+    if !path_has_normalized_components(path) {
         return None;
     }
     let mut tail = Vec::new();
@@ -157,9 +170,9 @@ fn resolve_relative_symlink_within_root(
     session_root: &Path,
     parent_rel: &[OsString],
     link_target: &Path,
-    hops_left: usize,
+    hops_left: &mut usize,
 ) -> Result<Vec<OsString>> {
-    if hops_left == 0 {
+    if *hops_left == 0 {
         bail!("symlink loop or excessive symlink depth in {}", session_root.display());
     }
     if link_target.is_absolute() {
@@ -186,13 +199,20 @@ fn resolve_relative_symlink_within_root(
                 let disk_path = join_rel_parts(session_root, &cursor);
                 match fs::symlink_metadata(&disk_path) {
                     Ok(meta) if meta.file_type().is_symlink() => {
+                        if *hops_left == 0 {
+                            bail!(
+                                "symlink loop or excessive symlink depth in {}",
+                                session_root.display()
+                            );
+                        }
+                        *hops_left -= 1;
                         let next_target = fs::read_link(&disk_path)?;
                         cursor.pop();
                         cursor = resolve_relative_symlink_within_root(
                             session_root,
                             &cursor,
                             &next_target,
-                            hops_left - 1,
+                            hops_left,
                         )?;
                     }
                     Ok(_) => {}
@@ -231,11 +251,12 @@ fn validate_dir_symlinks_within(
         let meta = fs::symlink_metadata(&entry_path)?;
         if meta.file_type().is_symlink() {
             let link_target = fs::read_link(&entry_path)?;
+            let mut hops_left = MAX_INTERNAL_SYMLINK_HOPS;
             resolve_relative_symlink_within_root(
                 session_root,
                 rel_dir,
                 &link_target,
-                MAX_INTERNAL_SYMLINK_HOPS,
+                &mut hops_left,
             )?;
         } else if meta.is_file() {
         } else if meta.is_dir() {
@@ -310,11 +331,12 @@ fn copy_dir_within(
         let meta = fs::symlink_metadata(&entry_path)?;
         if meta.file_type().is_symlink() {
             let link_target = fs::read_link(&entry_path)?;
+            let mut hops_left = MAX_INTERNAL_SYMLINK_HOPS;
             let resolved_rel = resolve_relative_symlink_within_root(
                 session_root,
                 rel_dir,
                 &link_target,
-                MAX_INTERNAL_SYMLINK_HOPS,
+                &mut hops_left,
             )?;
             let resolved_source = join_rel_parts(session_root, &resolved_rel);
             create_relative_symlink(&link_target, &entry_dest, &resolved_source)?;

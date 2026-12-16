@@ -81,25 +81,34 @@ fn parse_and_validate_original_paths(raw_paths: &[String]) -> Result<Vec<PathBuf
         if raw.is_empty() {
             bail!("trash manifest contains an empty original path");
         }
-        let path = PathBuf::from(raw);
-        if !path.is_absolute() {
-            bail!("trash manifest contains a relative original path: {}", path.display());
+        if raw.ends_with('/') || raw.ends_with('\\') {
+            bail!("trash manifest contains a trailing separator in original path: {raw}");
         }
-        if !path.components().all(|comp| {
-            matches!(comp, Component::Prefix(_) | Component::RootDir | Component::Normal(_))
-        }) {
+        let path = PathBuf::from(raw);
+        if !path.is_absolute() || path.file_name().is_none() {
+            bail!("trash manifest contains a relative or root original path: {}", path.display());
+        }
+        let normalized: PathBuf = path.components().collect();
+        if normalized.as_os_str() != path.as_os_str()
+            || !normalized.components().all(|comp| {
+                matches!(comp, Component::Prefix(_) | Component::RootDir | Component::Normal(_))
+            })
+        {
             bail!("trash manifest contains a non-normalized original path: {}", path.display());
         }
         for existing in &paths {
-            if path == *existing || path.starts_with(existing) || existing.starts_with(&path) {
+            if normalized == *existing
+                || normalized.starts_with(existing)
+                || existing.starts_with(&normalized)
+            {
                 bail!(
                     "overlapping or duplicate original_paths in trash manifest: {} vs {}",
                     existing.display(),
-                    path.display()
+                    normalized.display()
                 );
             }
         }
-        paths.push(path);
+        paths.push(normalized);
     }
     Ok(paths)
 }
@@ -124,6 +133,14 @@ pub fn restore_single_entry_with_roots(
         })?;
         if backup_meta.file_type().is_symlink() {
             bail!("refusing to restore symlinked backup path: {}", backup.display());
+        }
+        if manifest.source == "claude-code"
+            && original.components().any(|comp| comp.as_os_str() == "memory")
+        {
+            bail!(
+                "refusing to restore {} into protected Claude memory directory",
+                original.display()
+            );
         }
         if !nonexistent_target_is_within_any(original, trusted_roots) {
             bail!(
@@ -181,6 +198,14 @@ pub fn restore_single_entry_with_roots(
     let mut copied: Vec<PathBuf> = Vec::new();
     for (index, original) in originals.iter().enumerate() {
         let backup = trash_path_for_root(&entry.dir, index, original);
+        if manifest.source == "claude-code"
+            && original.components().any(|comp| comp.as_os_str() == "memory")
+        {
+            bail!(
+                "refusing to restore {} into protected Claude memory directory",
+                original.display()
+            );
+        }
         if !nonexistent_target_is_within_any(original, trusted_roots) {
             for restored in copied.iter().rev() {
                 let _ = remove_path(restored);

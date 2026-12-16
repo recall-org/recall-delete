@@ -255,3 +255,109 @@ fn f11_and_f12_forgotten_label_passthrough_and_cli_tombstone_idempotency() {
     };
     assert!(!forgotten_target_has_local_native_data(&missing_codex).expect("absent codex"));
 }
+
+#[cfg(unix)]
+#[test]
+fn sec_f1_f2_f3_trailing_slash_symlink_dag_and_claude_memory_blocked() {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use crate::fs_ops::copy_path;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let claude_dir = tmp.path().join(".claude");
+    let projects = claude_dir.join("projects");
+    fs::create_dir_all(&projects).expect("mkdir projects");
+    let claude_roots = claude_trusted_roots_under(std::slice::from_ref(&claude_dir));
+    let outside_dir = tmp.path().join("outside-target");
+    let evil_link = projects.join("evil_link");
+    symlink(&outside_dir, &evil_link).expect("dangling link");
+
+    let trailing_slash_path = format!("{}/", evil_link.display());
+    assert!(!nonexistent_target_is_within_any(Path::new(&trailing_slash_path), &claude_roots));
+    let trailing_dot_path = format!("{}/.", evil_link.display());
+    assert!(!nonexistent_target_is_within_any(Path::new(&trailing_dot_path), &claude_roots));
+
+    let trash_slash = tmp.path().join("trash-slash");
+    let backup_dir = trash_path_for_root(&trash_slash, 0, &evil_link);
+    fs::create_dir_all(&backup_dir).expect("mkdir backup");
+    fs::write(backup_dir.join("payload.txt"), "bad").expect("write payload");
+    let manifest = serde_json::json!({
+        "version": 3,
+        "recall_session_id": "forgotten:claude-code:t1",
+        "source": "claude-code",
+        "source_id": "t1",
+        "deleted_at_ms": 6000,
+        "original_paths": [trailing_slash_path],
+        "native_delete_command": null,
+        "backup_kind": "already_forgotten"
+    });
+    fs::write(trash_slash.join("manifest.json"), manifest.to_string()).expect("write manifest");
+    let entry_slash = TrashEntry {
+        name: "trash-slash".to_string(),
+        recall_session_id: "forgotten:claude-code:t1".to_string(),
+        source: "claude-code".to_string(),
+        source_id: "t1".to_string(),
+        deleted_at_ms: 6000,
+        dir: trash_slash,
+        parent_session_id: None,
+        batch_id: None,
+        depth: 0,
+        backup_kind: BackupKind::AlreadyForgotten,
+    };
+    let cli = RecallCli::from_env();
+    assert!(restore_single_entry_with_roots(&cli, &entry_slash, &claude_roots).is_err());
+    assert!(!outside_dir.exists());
+
+    let memory_target = projects.join("demo").join("memory").join("MEMORY.md");
+    let trash_mem = tmp.path().join("trash-mem");
+    fs::create_dir_all(&trash_mem).expect("mkdir trash-mem");
+    fs::write(trash_path_for_root(&trash_mem, 0, &memory_target), "bad prompt").expect("write mem");
+    let mem_session = SessionInfo {
+        id: "forgotten:claude-code:m1".to_string(),
+        source: "claude-code".to_string(),
+        source_id: "m1".to_string(),
+        title: String::new(),
+        is_import: false,
+        native_bound: true,
+        source_file_path: None,
+        children: Vec::new(),
+    };
+    write_manifest(
+        &mem_session,
+        std::slice::from_ref(&memory_target),
+        &trash_mem,
+        6001,
+        None,
+        None,
+        None,
+        0,
+        BackupKind::AlreadyForgotten,
+    )
+    .expect("write mem manifest");
+    let entry_mem = TrashEntry {
+        name: "trash-mem".to_string(),
+        recall_session_id: "forgotten:claude-code:m1".to_string(),
+        source: "claude-code".to_string(),
+        source_id: "m1".to_string(),
+        deleted_at_ms: 6001,
+        dir: trash_mem,
+        parent_session_id: None,
+        batch_id: None,
+        depth: 0,
+        backup_kind: BackupKind::AlreadyForgotten,
+    };
+    assert!(restore_single_entry_with_roots(&cli, &entry_mem, &claude_roots).is_err());
+    assert!(!memory_target.exists());
+
+    let dag_dir = tmp.path().join("dag-box");
+    fs::create_dir_all(dag_dir.join("d")).expect("mkdir dag d");
+    symlink(Path::new("d"), dag_dir.join("s0")).expect("s0");
+    for i in 1..=12 {
+        let prev = format!("s{}", i - 1);
+        symlink(Path::new(&format!("{prev}/../{prev}")), dag_dir.join(format!("s{i}")))
+            .expect("dag link");
+    }
+    assert!(copy_path(&dag_dir, &tmp.path().join("dag-dst")).is_err());
+}
