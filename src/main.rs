@@ -77,6 +77,8 @@ struct DeleteArgs {
     index_only: bool,
     #[arg(long, help = "Show what would be deleted without changing anything")]
     dry_run: bool,
+    #[arg(long, help = "Continue deleting remaining sessions when one target fails")]
+    continue_on_error: bool,
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 }
@@ -160,28 +162,47 @@ fn run(cli: Cli) -> Result<()> {
                 DeleteMode::Trash
             };
             let include_children = !args.no_children;
-            let targets = resolve_targets(
+            let resolved = resolve_targets(
                 &recall,
                 &args.ids,
                 args.source.as_deref(),
                 args.source_id.as_deref(),
                 args.forgotten,
                 include_children,
+                args.continue_on_error,
             )?;
-            let results = execute_batch(&recall, &targets, mode, include_children, args.dry_run)?;
+            let mut report = execute_batch(
+                &recall,
+                &resolved.targets,
+                mode,
+                include_children,
+                args.dry_run,
+                args.continue_on_error,
+            )?;
+            let mut failures = resolved.failures;
+            failures.append(&mut report.failures);
+            let results = report.results;
             match args.format {
                 OutputFormat::Json => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
+                    let payload = if failures.is_empty() {
+                        json!({
                             "dry_run": args.dry_run,
                             "count": results.len(),
                             "results": results,
-                        }))?
-                    );
+                        })
+                    } else {
+                        json!({
+                            "dry_run": args.dry_run,
+                            "count": results.len(),
+                            "results": results,
+                            "failed_count": failures.len(),
+                            "failures": failures,
+                        })
+                    };
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
                 }
                 OutputFormat::Text => {
-                    if results.is_empty() {
+                    if results.is_empty() && failures.is_empty() {
                         println!("No sessions to delete.");
                     } else {
                         for item in &results {
@@ -196,8 +217,18 @@ fn run(cli: Cli) -> Result<()> {
                                 item.mode, item.source, item.source_id, item.session_id
                             );
                         }
+                        if !failures.is_empty() {
+                            eprintln!(
+                                "batch summary: {} succeeded, {} failed",
+                                results.len(),
+                                failures.len()
+                            );
+                        }
                     }
                 }
+            }
+            if !failures.is_empty() {
+                bail!("{} session(s) failed during batch delete", failures.len());
             }
             Ok(())
         }
