@@ -344,3 +344,99 @@ fn execute_batch_continue_on_error_records_plan_failures_and_keeps_valid_targets
     assert_eq!(report.failures[0].session_id, "sess-unsupported");
     assert_eq!(report.failures[0].stage, "plan");
 }
+
+#[test]
+fn execute_batch_continue_on_error_skips_ancestors_when_descendant_fails() {
+    let child = crate::delete::TargetEntry {
+        session: crate::recall_cli::SessionInfo {
+            id: "sess-child".to_string(),
+            source: "unknown-agent".to_string(),
+            source_id: "c1".to_string(),
+            title: "Child".to_string(),
+            is_import: false,
+            native_bound: true,
+            source_file_path: None,
+            children: Vec::new(),
+        },
+        parent_session_id: Some("sess-parent".to_string()),
+        depth: 2,
+        already_forgotten: false,
+    };
+    let parent = crate::delete::TargetEntry {
+        session: crate::recall_cli::SessionInfo {
+            id: "sess-parent".to_string(),
+            source: "opencode".to_string(),
+            source_id: "ses_parent".to_string(),
+            title: "Parent".to_string(),
+            is_import: false,
+            native_bound: true,
+            source_file_path: None,
+            children: vec![crate::recall_cli::ChildSessionRef {
+                id: "sess-child".to_string(),
+                source: "unknown-agent".to_string(),
+                source_id: "c1".to_string(),
+                parent_id: Some("sess-parent".to_string()),
+                depth: 1,
+                relation: "spawn".to_string(),
+            }],
+        },
+        parent_session_id: Some("sess-root".to_string()),
+        depth: 1,
+        already_forgotten: false,
+    };
+    let root = crate::delete::TargetEntry {
+        session: crate::recall_cli::SessionInfo {
+            id: "sess-root".to_string(),
+            source: "opencode".to_string(),
+            source_id: "ses_root".to_string(),
+            title: "Root".to_string(),
+            is_import: false,
+            native_bound: true,
+            source_file_path: None,
+            children: vec![crate::recall_cli::ChildSessionRef {
+                id: "sess-parent".to_string(),
+                source: "opencode".to_string(),
+                source_id: "ses_parent".to_string(),
+                parent_id: Some("sess-root".to_string()),
+                depth: 1,
+                relation: "spawn".to_string(),
+            }],
+        },
+        parent_session_id: None,
+        depth: 0,
+        already_forgotten: false,
+    };
+    let unrelated = crate::delete::TargetEntry {
+        session: crate::recall_cli::SessionInfo {
+            id: "sess-unrelated".to_string(),
+            source: "codex".to_string(),
+            source_id: "u1".to_string(),
+            title: "Unrelated".to_string(),
+            is_import: true,
+            native_bound: false,
+            source_file_path: None,
+            children: Vec::new(),
+        },
+        parent_session_id: None,
+        depth: 0,
+        already_forgotten: false,
+    };
+
+    let cli = crate::recall_cli::RecallCli::from_env();
+    let report = crate::delete::execute_batch(
+        &cli,
+        &[child, parent, root, unrelated],
+        crate::delete::DeleteMode::Trash,
+        true,
+        true,
+        true,
+    )
+    .expect("ancestor skip report");
+
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].session_id, "sess-unrelated");
+    let failed_ids: Vec<&str> = report.failures.iter().map(|f| f.session_id.as_str()).collect();
+    assert_eq!(failed_ids, vec!["sess-child", "sess-parent", "sess-root"]);
+    assert!(report.failures[1].error.contains("sess-child"));
+    assert!(report.failures[2].error.contains("sess-parent"));
+}

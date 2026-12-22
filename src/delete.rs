@@ -356,6 +356,55 @@ pub fn forgotten_target_has_local_native_data(session: &SessionInfo) -> Result<b
     }
 }
 
+fn build_children_map(targets: &[TargetEntry]) -> HashMap<String, Vec<String>> {
+    let mut children_by_id: HashMap<String, Vec<String>> = HashMap::new();
+    for target in targets {
+        let entry = children_by_id.entry(target.session.id.clone()).or_default();
+        for child in &target.session.children {
+            if !entry.contains(&child.id) {
+                entry.push(child.id.clone());
+            }
+        }
+        if let Some(parent_id) = &target.parent_session_id {
+            let parent_entry = children_by_id.entry(parent_id.clone()).or_default();
+            if !parent_entry.contains(&target.session.id) {
+                parent_entry.push(target.session.id.clone());
+            }
+        }
+    }
+    children_by_id
+}
+
+fn first_failed_descendant(
+    session_id: &str,
+    children_by_id: &HashMap<String, Vec<String>>,
+    failed_ids: &HashSet<String>,
+) -> Option<String> {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(session_id.to_string());
+    if let Some(children) = children_by_id.get(session_id) {
+        for child in children {
+            if visited.insert(child.clone()) {
+                queue.push_back(child.as_str());
+            }
+        }
+    }
+    while let Some(current) = queue.pop_front() {
+        if failed_ids.contains(current) {
+            return Some(current.to_string());
+        }
+        if let Some(children) = children_by_id.get(current) {
+            for child in children {
+                if visited.insert(child.clone()) {
+                    queue.push_back(child.as_str());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn execute_batch(
     cli: &RecallCli,
     targets: &[TargetEntry],
@@ -364,9 +413,30 @@ pub fn execute_batch(
     dry_run: bool,
     continue_on_error: bool,
 ) -> Result<BatchReport> {
+    let children_by_id = build_children_map(targets);
+    let mut failed_ids: HashSet<String> = HashSet::new();
     let mut planned: Vec<(&TargetEntry, DeletePlan)> = Vec::with_capacity(targets.len());
     let mut failures = Vec::new();
     for target in targets {
+        if continue_on_error
+            && let Some(desc_id) =
+                first_failed_descendant(&target.session.id, &children_by_id, &failed_ids)
+        {
+            let msg = format!("skipped because descendant session {desc_id} failed");
+            eprintln!(
+                "failed [plan] {} {} ({}): {msg}",
+                target.session.source, target.session.source_id, target.session.id
+            );
+            failed_ids.insert(target.session.id.clone());
+            failures.push(BatchFailure {
+                session_id: target.session.id.clone(),
+                source: Some(target.session.source.clone()),
+                source_id: Some(target.session.source_id.clone()),
+                stage: "plan",
+                error: msg,
+            });
+            continue;
+        }
         if target.already_forgotten {
             match forgotten_target_has_local_native_data(&target.session) {
                 Ok(false) => {
@@ -382,6 +452,7 @@ pub fn execute_batch(
                         "failed [plan] {} {} ({}): {error}",
                         target.session.source, target.session.source_id, target.session.id
                     );
+                    failed_ids.insert(target.session.id.clone());
                     failures.push(BatchFailure {
                         session_id: target.session.id.clone(),
                         source: Some(target.session.source.clone()),
@@ -401,6 +472,7 @@ pub fn execute_batch(
                     "failed [plan] {} {} ({}): {error}",
                     target.session.source, target.session.source_id, target.session.id
                 );
+                failed_ids.insert(target.session.id.clone());
                 failures.push(BatchFailure {
                     session_id: target.session.id.clone(),
                     source: Some(target.session.source.clone()),
@@ -419,6 +491,25 @@ pub fn execute_batch(
 
     let mut results = Vec::with_capacity(planned.len());
     for (target, plan) in planned {
+        if continue_on_error
+            && let Some(desc_id) =
+                first_failed_descendant(&target.session.id, &children_by_id, &failed_ids)
+        {
+            let msg = format!("skipped because descendant session {desc_id} failed");
+            eprintln!(
+                "failed [execute] {} {} ({}): {msg}",
+                target.session.source, target.session.source_id, target.session.id
+            );
+            failed_ids.insert(target.session.id.clone());
+            failures.push(BatchFailure {
+                session_id: target.session.id.clone(),
+                source: Some(target.session.source.clone()),
+                source_id: Some(target.session.source_id.clone()),
+                stage: "execute",
+                error: msg,
+            });
+            continue;
+        }
         match execute_one(cli, target, &plan, dry_run, batch_id.clone()) {
             Ok(res) => results.push(res),
             Err(error) if continue_on_error => {
@@ -426,6 +517,7 @@ pub fn execute_batch(
                     "failed [execute] {} {} ({}): {error}",
                     target.session.source, target.session.source_id, target.session.id
                 );
+                failed_ids.insert(target.session.id.clone());
                 failures.push(BatchFailure {
                     session_id: target.session.id.clone(),
                     source: Some(target.session.source.clone()),
