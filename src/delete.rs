@@ -8,7 +8,9 @@ use serde::Serialize;
 
 use crate::adapters::{self, NativeCommand};
 use crate::fs_ops::remove_path;
-use crate::recall_cli::{ForgottenNativeEntry, ListedSession, RecallCli, SessionInfo};
+use crate::recall_cli::{
+    ChildSessionRef, ForgottenNativeEntry, ListedSession, RecallCli, SessionInfo,
+};
 use crate::trash::{self, BackupKind, TrashMove};
 
 fn now_ms() -> i64 {
@@ -189,6 +191,8 @@ pub fn filter_forgotten_entries(
 pub fn expand_targets_with_loader<F>(
     seeds: Vec<SessionInfo>,
     include_children: bool,
+    continue_on_error: bool,
+    failures: &mut Vec<BatchFailure>,
     mut load_by_id: F,
 ) -> Result<Vec<TargetEntry>>
 where
@@ -197,6 +201,9 @@ where
     let mut nodes: HashMap<String, SessionInfo> = HashMap::new();
     let mut order_seen: Vec<String> = Vec::new();
     let mut queue: VecDeque<String> = VecDeque::new();
+    let mut failed_ids: HashSet<String> = failures.iter().map(|f| f.session_id.clone()).collect();
+    let failed_source_keys: HashSet<(String, String)> =
+        failures.iter().filter_map(|f| Some((f.source.clone()?, f.source_id.clone()?))).collect();
 
     for seed in seeds {
         let seed_id = seed.id.clone();
@@ -210,22 +217,47 @@ where
     }
 
     while let Some(current_id) = queue.pop_front() {
-        let child_ids: Vec<String> = nodes
-            .get(&current_id)
-            .map(|node| node.children.iter().map(|c| c.id.clone()).collect())
-            .unwrap_or_default();
-        for child_id in child_ids {
-            if nodes.contains_key(&child_id) {
+        let children: Vec<ChildSessionRef> =
+            nodes.get(&current_id).map(|node| node.children.clone()).unwrap_or_default();
+        for child in children {
+            if nodes.contains_key(&child.id) {
                 continue;
             }
-            match load_by_id(&child_id) {
+            let already_failed = failed_ids.contains(&child.id)
+                || (!child.source_id.is_empty()
+                    && failed_source_keys
+                        .contains(&(child.source.clone(), child.source_id.clone())));
+            if already_failed {
+                continue;
+            }
+            match load_by_id(&child.id) {
                 Ok(child_info) => {
-                    order_seen.push(child_id.clone());
-                    nodes.insert(child_id.clone(), child_info);
-                    queue.push_back(child_id);
+                    order_seen.push(child.id.clone());
+                    nodes.insert(child.id.clone(), child_info);
+                    queue.push_back(child.id);
+                }
+                Err(error) if continue_on_error => {
+                    if !child.source_id.is_empty() {
+                        eprintln!(
+                            "failed [resolve] {} {} ({}): {error}",
+                            child.source, child.source_id, child.id
+                        );
+                    } else {
+                        eprintln!("failed [resolve] {}: {error}", child.id);
+                    }
+                    failed_ids.insert(child.id.clone());
+                    failures.push(BatchFailure {
+                        session_id: child.id,
+                        source: Some(child.source),
+                        source_id: (!child.source_id.is_empty()).then_some(child.source_id),
+                        stage: "resolve",
+                        error: format!("{error:#}"),
+                    });
                 }
                 Err(error) => {
-                    eprintln!("warning: skipping unreadable child session {child_id}: {error}");
+                    return Err(
+                        error.context(format!("failed to resolve child session {}", child.id))
+                    );
                 }
             }
         }
@@ -368,7 +400,13 @@ pub fn resolve_targets(cli: &RecallCli, req: &ResolveRequest<'_>) -> Result<Reso
         let targets = if seeds.is_empty() {
             Vec::new()
         } else {
-            expand_targets_with_loader(seeds, include_children, |id| cli.show_by_id(id))?
+            expand_targets_with_loader(
+                seeds,
+                include_children,
+                continue_on_error,
+                &mut failures,
+                |id| cli.show_by_id(id),
+            )?
         };
         return Ok(ResolvedTargets { targets, failures });
     }
@@ -423,7 +461,13 @@ pub fn resolve_targets(cli: &RecallCli, req: &ResolveRequest<'_>) -> Result<Reso
     let targets = if seeds.is_empty() {
         Vec::new()
     } else {
-        expand_targets_with_loader(seeds, include_children, |id| cli.show_by_id(id))?
+        expand_targets_with_loader(
+            seeds,
+            include_children,
+            continue_on_error,
+            &mut failures,
+            |id| cli.show_by_id(id),
+        )?
     };
     Ok(ResolvedTargets { targets, failures })
 }
@@ -568,13 +612,31 @@ fn first_failed_descendant(
 pub fn execute_batch(
     cli: &RecallCli,
     targets: &[TargetEntry],
+    prior_failures: &[BatchFailure],
     mode: DeleteMode,
     include_children: bool,
     dry_run: bool,
     continue_on_error: bool,
 ) -> Result<BatchReport> {
     let children_by_id = build_children_map(targets);
-    let mut failed_ids: HashSet<String> = HashSet::new();
+    let mut failed_ids: HashSet<String> =
+        prior_failures.iter().map(|f| f.session_id.clone()).collect();
+    let prior_source_keys: HashSet<(&str, &str)> = prior_failures
+        .iter()
+        .filter_map(|f| Some((f.source.as_deref()?, f.source_id.as_deref()?)))
+        .collect();
+    if !prior_source_keys.is_empty() {
+        for target in targets {
+            for child in &target.session.children {
+                if !child.source_id.is_empty()
+                    && prior_source_keys
+                        .contains(&(child.source.as_str(), child.source_id.as_str()))
+                {
+                    failed_ids.insert(child.id.clone());
+                }
+            }
+        }
+    }
     let mut planned: Vec<(&TargetEntry, DeletePlan)> = Vec::with_capacity(targets.len());
     let mut failures = Vec::new();
     for target in targets {

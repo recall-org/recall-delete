@@ -197,7 +197,8 @@ fn expand_targets_walks_topology_children_recursively_deepest_first() {
     store.insert("child".to_string(), child);
     store.insert("grandchild".to_string(), grandchild);
 
-    let targets = expand_targets_with_loader(vec![parent], true, |id| {
+    let mut failures = Vec::new();
+    let targets = expand_targets_with_loader(vec![parent], true, false, &mut failures, |id| {
         store.get(id).cloned().ok_or_else(|| anyhow::anyhow!("not found: {id}"))
     })
     .expect("expanded");
@@ -320,6 +321,7 @@ fn execute_batch_continue_on_error_records_plan_failures_and_keeps_valid_targets
         crate::delete::execute_batch(
             &cli,
             &targets,
+            &[],
             crate::delete::DeleteMode::Trash,
             true,
             true,
@@ -331,6 +333,7 @@ fn execute_batch_continue_on_error_records_plan_failures_and_keeps_valid_targets
     let report = crate::delete::execute_batch(
         &cli,
         &targets,
+        &[],
         crate::delete::DeleteMode::Trash,
         true,
         true,
@@ -426,6 +429,7 @@ fn execute_batch_continue_on_error_skips_ancestors_when_descendant_fails() {
     let report = crate::delete::execute_batch(
         &cli,
         &[child, parent, root, unrelated],
+        &[],
         crate::delete::DeleteMode::Trash,
         true,
         true,
@@ -552,9 +556,14 @@ fn expand_targets_preserves_parent_child_depth_when_both_are_seeds() {
         source_file_path: None,
         children: Vec::new(),
     };
-    let targets = crate::delete::expand_targets_with_loader(vec![parent, child], true, |_| {
-        anyhow::bail!("should not need to reload existing seeds")
-    })
+    let mut failures = Vec::new();
+    let targets = crate::delete::expand_targets_with_loader(
+        vec![parent, child],
+        true,
+        false,
+        &mut failures,
+        |_| anyhow::bail!("should not need to reload existing seeds"),
+    )
     .expect("expand");
     assert_eq!(targets.len(), 2);
     assert_eq!(targets[0].session.id, "child-1");
@@ -605,4 +614,133 @@ fn resolve_targets_rejects_empty_project_and_filter_with_ids() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn expand_targets_records_unreadable_child_and_blocks_ancestors_from_prior_failures() {
+    let grandchild_ref = crate::recall_cli::ChildSessionRef {
+        id: "sess-grandchild".to_string(),
+        source: "opencode".to_string(),
+        source_id: "ses_gc".to_string(),
+        parent_id: Some("sess-parent".to_string()),
+        depth: 1,
+        relation: "spawn".to_string(),
+    };
+    let parent = crate::recall_cli::SessionInfo {
+        id: "sess-parent".to_string(),
+        source: "opencode".to_string(),
+        source_id: "ses_p".to_string(),
+        title: "Parent".to_string(),
+        is_import: false,
+        native_bound: true,
+        source_file_path: None,
+        children: vec![grandchild_ref.clone()],
+    };
+    let root = crate::recall_cli::SessionInfo {
+        id: "sess-root".to_string(),
+        source: "opencode".to_string(),
+        source_id: "ses_r".to_string(),
+        title: "Root".to_string(),
+        is_import: false,
+        native_bound: true,
+        source_file_path: None,
+        children: vec![crate::recall_cli::ChildSessionRef {
+            id: "sess-parent".to_string(),
+            source: "opencode".to_string(),
+            source_id: "ses_p".to_string(),
+            parent_id: Some("sess-root".to_string()),
+            depth: 1,
+            relation: "spawn".to_string(),
+        }],
+    };
+    let unrelated = crate::recall_cli::SessionInfo {
+        id: "sess-unrelated".to_string(),
+        source: "codex".to_string(),
+        source_id: "u1".to_string(),
+        title: "Unrelated".to_string(),
+        is_import: true,
+        native_bound: false,
+        source_file_path: None,
+        children: Vec::new(),
+    };
+
+    let mut strict_failures = Vec::new();
+    assert!(
+        crate::delete::expand_targets_with_loader(
+            vec![root.clone(), parent.clone()],
+            true,
+            false,
+            &mut strict_failures,
+            |id| anyhow::bail!("missing child: {id}"),
+        )
+        .is_err()
+    );
+
+    let mut expand_failures = Vec::new();
+    let targets = crate::delete::expand_targets_with_loader(
+        vec![root.clone(), parent.clone(), unrelated.clone()],
+        true,
+        true,
+        &mut expand_failures,
+        |id| anyhow::bail!("missing child: {id}"),
+    )
+    .expect("continue on unreadable child");
+    assert_eq!(expand_failures.len(), 1);
+    assert_eq!(expand_failures[0].session_id, "sess-grandchild");
+    assert_eq!(expand_failures[0].stage, "resolve");
+
+    let cli = crate::recall_cli::RecallCli::from_env();
+    let report = crate::delete::execute_batch(
+        &cli,
+        &targets,
+        &expand_failures,
+        crate::delete::DeleteMode::Trash,
+        true,
+        true,
+        true,
+    )
+    .expect("execute with expansion failures");
+    let deleted_ids: Vec<&str> = report.results.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(deleted_ids, vec!["sess-unrelated"]);
+    let skipped_ids: Vec<&str> = report.failures.iter().map(|f| f.session_id.as_str()).collect();
+    assert_eq!(skipped_ids, vec!["sess-parent", "sess-root"]);
+
+    let mut prior_failures = vec![crate::delete::BatchFailure {
+        session_id: "opencode:ses_gc".to_string(),
+        source: Some("opencode".to_string()),
+        source_id: Some("ses_gc".to_string()),
+        stage: "resolve",
+        error: "show by source failed".to_string(),
+    }];
+    let mut loader_calls = 0usize;
+    let source_targets = crate::delete::expand_targets_with_loader(
+        vec![root, parent, unrelated],
+        true,
+        true,
+        &mut prior_failures,
+        |_| {
+            loader_calls += 1;
+            anyhow::bail!("should not retry already-failed source key")
+        },
+    )
+    .expect("expand skips already-failed source key");
+    assert_eq!(loader_calls, 0);
+    assert_eq!(prior_failures.len(), 1);
+
+    let source_report = crate::delete::execute_batch(
+        &cli,
+        &source_targets,
+        &prior_failures,
+        crate::delete::DeleteMode::Trash,
+        true,
+        true,
+        true,
+    )
+    .expect("execute skips ancestors matching failed source key");
+    let source_deleted: Vec<&str> =
+        source_report.results.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(source_deleted, vec!["sess-unrelated"]);
+    let source_skipped: Vec<&str> =
+        source_report.failures.iter().map(|f| f.session_id.as_str()).collect();
+    assert_eq!(source_skipped, vec!["sess-parent", "sess-root"]);
 }

@@ -207,6 +207,7 @@ fn run(cli: Cli) -> Result<()> {
             let mut report = execute_batch(
                 &recall,
                 &resolved.targets,
+                &resolved.failures,
                 mode,
                 include_children,
                 args.dry_run,
