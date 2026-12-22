@@ -21,7 +21,7 @@ fn manifest_matches_package_and_protocol_contract() {
     assert_eq!(manifest["name"], "delete");
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest["protocol"], 2);
-    assert_eq!(manifest["min_recall"], "1.1.0-rc.3");
+    assert_eq!(manifest["min_recall"], "1.2.0");
 }
 
 #[test]
@@ -439,4 +439,170 @@ fn execute_batch_continue_on_error_skips_ancestors_when_descendant_fails() {
     assert_eq!(failed_ids, vec!["sess-child", "sess-parent", "sess-root"]);
     assert!(report.failures[1].error.contains("sess-child"));
     assert!(report.failures[2].error.contains("sess-parent"));
+}
+
+#[test]
+fn parse_and_filter_listed_sessions_supports_count_title_and_age() {
+    let now_ms = 1_800_000_000_000i64;
+    let day_ms = 86_400_000i64;
+    let payload = json!({
+        "sessions": [
+            {
+                "id": "s-short-old",
+                "source": "codex",
+                "title": "Reply to greeting",
+                "custom_title": null,
+                "message_count": 2,
+                "started_at": now_ms - 10 * day_ms,
+                "updated_at": now_ms - 10 * day_ms
+            },
+            {
+                "id": "s-custom-title",
+                "source": "pi",
+                "title": "Untitled",
+                "custom_title": "Smoke PONG check",
+                "message_count": 4,
+                "started_at": now_ms - 2 * day_ms,
+                "updated_at": now_ms - 2 * day_ms
+            },
+            {
+                "id": "s-long-work",
+                "source": "claude-code",
+                "title": "Refactor auth pipeline",
+                "custom_title": null,
+                "message_count": 42,
+                "started_at": now_ms - 20 * day_ms,
+                "updated_at": now_ms - 20 * day_ms
+            }
+        ]
+    });
+    let listed = crate::recall_cli::parse_session_list(&payload).expect("parse session list");
+    assert_eq!(listed.len(), 3);
+
+    let short = crate::delete::filter_listed_sessions(
+        &listed,
+        &crate::delete::SessionFilter { max_messages: Some(4), ..Default::default() },
+        now_ms,
+    )
+    .expect("short filter");
+    assert_eq!(short, vec!["s-short-old", "s-custom-title"]);
+
+    let titled = crate::delete::filter_listed_sessions(
+        &listed,
+        &crate::delete::SessionFilter {
+            title_contains: vec!["greeting".to_string(), "pong".to_string()],
+            ..Default::default()
+        },
+        now_ms,
+    )
+    .expect("title filter");
+    assert_eq!(titled, vec!["s-short-old", "s-custom-title"]);
+
+    let old_and_short = crate::delete::filter_listed_sessions(
+        &listed,
+        &crate::delete::SessionFilter {
+            max_messages: Some(5),
+            older_than_days: Some(7),
+            ..Default::default()
+        },
+        now_ms,
+    )
+    .expect("combined filter");
+    assert_eq!(old_and_short, vec!["s-short-old"]);
+
+    assert!(
+        crate::delete::filter_listed_sessions(
+            &listed,
+            &crate::delete::SessionFilter {
+                title_contains: vec!["   ".to_string()],
+                ..Default::default()
+            },
+            now_ms,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn expand_targets_preserves_parent_child_depth_when_both_are_seeds() {
+    let parent = crate::recall_cli::SessionInfo {
+        id: "parent-1".to_string(),
+        source: "opencode".to_string(),
+        source_id: "ses_p1".to_string(),
+        title: "Parent".to_string(),
+        is_import: false,
+        native_bound: true,
+        source_file_path: None,
+        children: vec![crate::recall_cli::ChildSessionRef {
+            id: "child-1".to_string(),
+            source: "opencode".to_string(),
+            source_id: "ses_c1".to_string(),
+            parent_id: Some("parent-1".to_string()),
+            depth: 1,
+            relation: "spawn".to_string(),
+        }],
+    };
+    let child = crate::recall_cli::SessionInfo {
+        id: "child-1".to_string(),
+        source: "opencode".to_string(),
+        source_id: "ses_c1".to_string(),
+        title: "Child".to_string(),
+        is_import: false,
+        native_bound: true,
+        source_file_path: None,
+        children: Vec::new(),
+    };
+    let targets = crate::delete::expand_targets_with_loader(vec![parent, child], true, |_| {
+        anyhow::bail!("should not need to reload existing seeds")
+    })
+    .expect("expand");
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].session.id, "child-1");
+    assert_eq!(targets[0].depth, 1);
+    assert_eq!(targets[0].parent_session_id.as_deref(), Some("parent-1"));
+    assert_eq!(targets[1].session.id, "parent-1");
+    assert_eq!(targets[1].depth, 0);
+    assert_eq!(targets[1].parent_session_id, None);
+}
+
+#[test]
+fn resolve_targets_rejects_empty_project_and_filter_with_ids() {
+    let cli = crate::recall_cli::RecallCli::from_env();
+    let empty_proj = crate::delete::SessionFilter {
+        project: Some("   ".to_string()),
+        max_messages: Some(2),
+        ..Default::default()
+    };
+    assert!(
+        crate::delete::resolve_targets(
+            &cli,
+            &crate::delete::ResolveRequest {
+                ids: &[],
+                source: None,
+                source_id: None,
+                forgotten: false,
+                filter: &empty_proj,
+                include_children: true,
+                continue_on_error: false,
+            },
+        )
+        .is_err()
+    );
+    let with_id = crate::delete::SessionFilter { max_messages: Some(2), ..Default::default() };
+    let ids = vec!["id-1".to_string()];
+    assert!(
+        crate::delete::resolve_targets(
+            &cli,
+            &crate::delete::ResolveRequest {
+                ids: &ids,
+                source: None,
+                source_id: None,
+                forgotten: false,
+                filter: &with_id,
+                include_children: true,
+                continue_on_error: false,
+            },
+        )
+        .is_err()
+    );
 }

@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::adapters::{self, NativeCommand};
 use crate::fs_ops::remove_path;
-use crate::recall_cli::{ForgottenNativeEntry, RecallCli, SessionInfo};
+use crate::recall_cli::{ForgottenNativeEntry, ListedSession, RecallCli, SessionInfo};
 use crate::trash::{self, BackupKind, TrashMove};
 
 fn now_ms() -> i64 {
@@ -84,6 +84,73 @@ pub struct ResolvedTargets {
     pub failures: Vec<BatchFailure>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SessionFilter {
+    pub project: Option<String>,
+    pub max_messages: Option<u64>,
+    pub title_contains: Vec<String>,
+    pub older_than_days: Option<u64>,
+}
+
+impl SessionFilter {
+    pub fn is_active(&self) -> bool {
+        self.max_messages.is_some()
+            || !self.title_contains.is_empty()
+            || self.older_than_days.is_some()
+    }
+}
+
+const MS_PER_DAY: i64 = 86_400_000;
+
+pub fn filter_listed_sessions(
+    sessions: &[ListedSession],
+    filter: &SessionFilter,
+    current_ms: i64,
+) -> Result<Vec<String>> {
+    let needles: Vec<String> = filter
+        .title_contains
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !filter.title_contains.is_empty() && needles.is_empty() {
+        bail!("--title-contains requires a non-empty substring");
+    }
+    let cutoff_ms = filter.older_than_days.map(|days| {
+        let delta = i64::try_from(days).unwrap_or(i64::MAX).saturating_mul(MS_PER_DAY);
+        current_ms.saturating_sub(delta)
+    });
+
+    let mut matched = Vec::new();
+    for session in sessions {
+        if let Some(max_msg) = filter.max_messages
+            && session.message_count > max_msg
+        {
+            continue;
+        }
+        if let Some(cutoff) = cutoff_ms {
+            let activity_ms =
+                if session.updated_at > 0 { session.updated_at } else { session.started_at };
+            if activity_ms <= 0 || activity_ms >= cutoff {
+                continue;
+            }
+        }
+        if !needles.is_empty() {
+            let title_lower = session.title.to_ascii_lowercase();
+            let custom_lower =
+                session.custom_title.as_deref().map(str::to_ascii_lowercase).unwrap_or_default();
+            if !needles
+                .iter()
+                .any(|needle| title_lower.contains(needle) || custom_lower.contains(needle))
+            {
+                continue;
+            }
+        }
+        matched.push(session.id.clone());
+    }
+    Ok(matched)
+}
+
 pub fn filter_forgotten_entries(
     entries: Vec<ForgottenNativeEntry>,
     source: Option<&str>,
@@ -127,61 +194,92 @@ pub fn expand_targets_with_loader<F>(
 where
     F: FnMut(&str) -> Result<SessionInfo>,
 {
-    let mut by_id: HashMap<String, TargetEntry> = HashMap::new();
+    let mut nodes: HashMap<String, SessionInfo> = HashMap::new();
     let mut order_seen: Vec<String> = Vec::new();
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(SessionInfo, usize)> = VecDeque::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
 
     for seed in seeds {
         let seed_id = seed.id.clone();
-        if visited.insert(seed_id.clone()) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = nodes.entry(seed_id.clone()) {
+            slot.insert(seed);
             order_seen.push(seed_id.clone());
-            by_id.insert(
-                seed_id.clone(),
-                TargetEntry {
-                    session: seed.clone(),
-                    parent_session_id: None,
-                    depth: 0,
-                    already_forgotten: false,
-                },
-            );
             if include_children {
-                queue.push_back((seed, 0));
+                queue.push_back(seed_id);
             }
         }
     }
 
-    while let Some((current, current_depth)) = queue.pop_front() {
-        let parent_id = current.id.clone();
-        for child in &current.children {
-            let next_depth = current_depth + 1;
-            if !visited.insert(child.id.clone()) {
+    while let Some(current_id) = queue.pop_front() {
+        let child_ids: Vec<String> = nodes
+            .get(&current_id)
+            .map(|node| node.children.iter().map(|c| c.id.clone()).collect())
+            .unwrap_or_default();
+        for child_id in child_ids {
+            if nodes.contains_key(&child_id) {
                 continue;
             }
-            match load_by_id(&child.id) {
+            match load_by_id(&child_id) {
                 Ok(child_info) => {
-                    order_seen.push(child.id.clone());
-                    by_id.insert(
-                        child.id.clone(),
-                        TargetEntry {
-                            session: child_info.clone(),
-                            parent_session_id: Some(parent_id.clone()),
-                            depth: next_depth,
-                            already_forgotten: false,
-                        },
-                    );
-                    queue.push_back((child_info, next_depth));
+                    order_seen.push(child_id.clone());
+                    nodes.insert(child_id.clone(), child_info);
+                    queue.push_back(child_id);
                 }
                 Err(error) => {
-                    eprintln!("warning: skipping unreadable child session {}: {error}", child.id);
+                    eprintln!("warning: skipping unreadable child session {child_id}: {error}");
+                }
+            }
+        }
+    }
+
+    let mut parent_of: HashMap<String, String> = HashMap::new();
+    for id in &order_seen {
+        if let Some(node) = nodes.get(id) {
+            for child in &node.children {
+                if child.id == *id
+                    || !nodes.contains_key(&child.id)
+                    || parent_of.contains_key(&child.id)
+                {
+                    continue;
+                }
+                let mut creates_cycle = false;
+                let mut cur = Some(id.as_str());
+                while let Some(ancestor) = cur {
+                    if ancestor == child.id {
+                        creates_cycle = true;
+                        break;
+                    }
+                    cur = parent_of.get(ancestor).map(String::as_str);
+                }
+                if !creates_cycle {
+                    parent_of.insert(child.id.clone(), id.clone());
                 }
             }
         }
     }
 
     let index_map: HashMap<String, usize> =
-        order_seen.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
-    let mut targets: Vec<TargetEntry> = by_id.into_values().collect();
+        order_seen.iter().enumerate().map(|(i, id)| (id.clone(), i)).collect();
+
+    let mut targets = Vec::with_capacity(nodes.len());
+    for id in &order_seen {
+        let Some(session) = nodes.get(id).cloned() else {
+            continue;
+        };
+        let parent_session_id = parent_of.get(id).cloned();
+        let mut depth = 0usize;
+        let mut seen_chain = HashSet::new();
+        seen_chain.insert(id.as_str());
+        let mut cur = parent_of.get(id).map(String::as_str);
+        while let Some(p) = cur {
+            if !seen_chain.insert(p) {
+                break;
+            }
+            depth += 1;
+            cur = parent_of.get(p).map(String::as_str);
+        }
+        targets.push(TargetEntry { session, parent_session_id, depth, already_forgotten: false });
+    }
+
     targets.sort_by(|a, b| {
         b.depth
             .cmp(&a.depth)
@@ -190,18 +288,32 @@ where
     Ok(targets)
 }
 
-pub fn resolve_targets(
-    cli: &RecallCli,
-    ids: &[String],
-    source: Option<&str>,
-    source_id: Option<&str>,
-    forgotten: bool,
-    include_children: bool,
-    continue_on_error: bool,
-) -> Result<ResolvedTargets> {
+pub struct ResolveRequest<'a> {
+    pub ids: &'a [String],
+    pub source: Option<&'a str>,
+    pub source_id: Option<&'a str>,
+    pub forgotten: bool,
+    pub filter: &'a SessionFilter,
+    pub include_children: bool,
+    pub continue_on_error: bool,
+}
+
+pub fn resolve_targets(cli: &RecallCli, req: &ResolveRequest<'_>) -> Result<ResolvedTargets> {
+    let ids = req.ids;
+    let source = req.source;
+    let source_id = req.source_id;
+    let forgotten = req.forgotten;
+    let filter = req.filter;
+    let include_children = req.include_children;
+    let continue_on_error = req.continue_on_error;
     if forgotten {
         if !ids.is_empty() {
             bail!("--forgotten cannot be combined with --id or --ids-file");
+        }
+        if filter.is_active() || filter.project.is_some() {
+            bail!(
+                "--forgotten cannot be combined with --max-messages, --title-contains, --older-than-days, or --project"
+            );
         }
         if source_id.is_some() && source.is_none() {
             bail!("--forgotten with --source-id requires --source");
@@ -211,8 +323,56 @@ pub fn resolve_targets(
         return Ok(ResolvedTargets { targets, failures: Vec::new() });
     }
 
+    if let Some(proj) = filter.project.as_deref()
+        && proj.trim().is_empty()
+    {
+        bail!("--project requires a non-empty value");
+    }
+
+    if filter.project.is_some() && !filter.is_active() {
+        bail!(
+            "--project requires at least one filter (--max-messages, --title-contains, or --older-than-days)"
+        );
+    }
+
+    if (filter.is_active() || filter.project.is_some()) && (!ids.is_empty() || source_id.is_some())
+    {
+        bail!(
+            "session filters and --project cannot be combined with --id, --ids-file, or --source-id"
+        );
+    }
+
     let mut seeds = Vec::new();
     let mut failures = Vec::new();
+
+    if filter.is_active() {
+        let project = filter.project.as_deref().map(str::trim);
+        let listed = cli.list_sessions(project, source)?;
+        let matched_ids = filter_listed_sessions(&listed, filter, now_ms())?;
+        for id in matched_ids {
+            match cli.show_by_id(&id) {
+                Ok(info) => seeds.push(info),
+                Err(error) if continue_on_error => {
+                    eprintln!("failed [resolve] {id}: {error}");
+                    failures.push(BatchFailure {
+                        session_id: id,
+                        source: None,
+                        source_id: None,
+                        stage: "resolve",
+                        error: format!("{error:#}"),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let targets = if seeds.is_empty() {
+            Vec::new()
+        } else {
+            expand_targets_with_loader(seeds, include_children, |id| cli.show_by_id(id))?
+        };
+        return Ok(ResolvedTargets { targets, failures });
+    }
+
     for id in ids {
         let trimmed = id.trim();
         if trimmed.is_empty() {
@@ -256,7 +416,7 @@ pub fn resolve_targets(
 
     if seeds.is_empty() && failures.is_empty() {
         bail!(
-            "missing session selector: pass --id, --ids-file, --source with --source-id, or --forgotten"
+            "missing session selector: pass --id, --ids-file, --source with --source-id, --forgotten, or a filter (--max-messages, --title-contains, --older-than-days)"
         );
     }
 

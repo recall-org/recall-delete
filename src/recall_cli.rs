@@ -35,6 +35,17 @@ pub struct SessionInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListedSession {
+    pub id: String,
+    pub source: String,
+    pub title: String,
+    pub custom_title: Option<String>,
+    pub message_count: u64,
+    pub started_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForgottenNativeEntry {
     pub source: String,
     pub source_id: String,
@@ -95,7 +106,8 @@ impl RecallCli {
     }
 
     pub fn show_by_id(&self, id: &str) -> Result<SessionInfo> {
-        let value = self.run_json(&["session", "show", "--id", id, "--format", "json"])?;
+        let value =
+            self.run_json(&["session", "show", "--id", id, "--local-only", "--format", "json"])?;
         parse_session_show(&value)
     }
 
@@ -131,6 +143,24 @@ impl RecallCli {
         args.push("--format");
         args.push("json");
         self.run_json(&args)
+    }
+
+    pub fn list_sessions(
+        &self,
+        project: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<Vec<ListedSession>> {
+        let mut args = vec!["session", "list", "--all", "--local-only", "--format", "json"];
+        if let Some(proj) = project {
+            args.push("--project");
+            args.push(proj);
+        }
+        if let Some(src) = source {
+            args.push("--source");
+            args.push(src);
+        }
+        let value = self.run_json(&args)?;
+        parse_session_list(&value)
     }
 
     pub fn list_forgotten(&self, source: Option<&str>) -> Result<Vec<ForgottenNativeEntry>> {
@@ -178,6 +208,41 @@ impl RecallCli {
             session_id: value.get("session_id").and_then(Value::as_str).map(str::to_string),
         })
     }
+}
+
+pub fn parse_session_list(value: &Value) -> Result<Vec<ListedSession>> {
+    let items = value
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("missing sessions array in recall session list output"))?;
+    let mut sessions = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(source) = item.get("source").and_then(Value::as_str) else {
+            continue;
+        };
+        let title = item.get("title").and_then(Value::as_str).unwrap_or_default().to_string();
+        let custom_title = item
+            .get("custom_title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let message_count = item.get("message_count").and_then(Value::as_u64).unwrap_or(0);
+        let started_at = item.get("started_at").and_then(Value::as_i64).unwrap_or(0);
+        let updated_at = item.get("updated_at").and_then(Value::as_i64).unwrap_or(started_at);
+        sessions.push(ListedSession {
+            id: id.to_string(),
+            source: source.to_string(),
+            title,
+            custom_title,
+            message_count,
+            started_at,
+            updated_at,
+        });
+    }
+    Ok(sessions)
 }
 
 pub fn parse_session_show(value: &Value) -> Result<SessionInfo> {
