@@ -15,7 +15,7 @@ Users can also invoke `recall delete ...` through standard Recall extension disp
 
 ## Commands
 
-- `recall-delete delete [--id <id>...] [--ids-file <path>] [--source <src> --source-id <sid>] [--forgotten [--source <src> [--source-id <sid>]]] [--no-children] [--permanent | --index-only] [--dry-run] [--format text|json]`
+- `recall-delete delete [--id <id>...] [--ids-file <path>] [--source <src> --source-id <sid>] [--forgotten [--source <src> [--source-id <sid>]]] [--no-children] [--permanent | --index-only] [--dry-run] [--continue-on-error] [--format text|json]`
 - `recall-delete trash list [--format text|json]`
 - `recall-delete trash restore <entry> [--batch] [--format text|json]`
 - `recall-delete trash purge <entry> --yes [--format text|json]`

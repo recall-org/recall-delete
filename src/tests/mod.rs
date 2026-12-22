@@ -280,3 +280,67 @@ fn codex_segmented_rollouts_and_index_restore_with_newline_guard() {
     let lines: Vec<&str> = after.lines().collect();
     assert_eq!(lines, vec![line2.as_str(), line1.as_str()]);
 }
+
+#[test]
+fn execute_batch_continue_on_error_records_plan_failures_and_keeps_valid_targets() {
+    let unsupported = crate::delete::TargetEntry {
+        session: crate::recall_cli::SessionInfo {
+            id: "sess-unsupported".to_string(),
+            source: "unknown-agent".to_string(),
+            source_id: "u1".to_string(),
+            title: "Unsupported".to_string(),
+            is_import: false,
+            native_bound: true,
+            source_file_path: None,
+            children: Vec::new(),
+        },
+        parent_session_id: None,
+        depth: 0,
+        already_forgotten: false,
+    };
+    let remote_copy = crate::delete::TargetEntry {
+        session: crate::recall_cli::SessionInfo {
+            id: "sess-remote".to_string(),
+            source: "codex".to_string(),
+            source_id: "r1".to_string(),
+            title: "Remote copy".to_string(),
+            is_import: true,
+            native_bound: false,
+            source_file_path: None,
+            children: Vec::new(),
+        },
+        parent_session_id: None,
+        depth: 0,
+        already_forgotten: false,
+    };
+    let cli = crate::recall_cli::RecallCli::from_env();
+    let targets = vec![unsupported, remote_copy];
+
+    assert!(
+        crate::delete::execute_batch(
+            &cli,
+            &targets,
+            crate::delete::DeleteMode::Trash,
+            true,
+            true,
+            false
+        )
+        .is_err()
+    );
+
+    let report = crate::delete::execute_batch(
+        &cli,
+        &targets,
+        crate::delete::DeleteMode::Trash,
+        true,
+        true,
+        true,
+    )
+    .expect("continue_on_error report");
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].session_id, "sess-remote");
+    assert_eq!(report.results[0].mode, "index-only");
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].session_id, "sess-unsupported");
+    assert_eq!(report.failures[0].stage, "plan");
+}
