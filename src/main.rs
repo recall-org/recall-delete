@@ -11,12 +11,12 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
-use crate::delete::{DeleteMode, execute_batch, resolve_targets};
+use crate::delete::{DeleteMode, ResolveRequest, SessionFilter, execute_batch, resolve_targets};
 use crate::recall_cli::RecallCli;
 
 const EXTENSION_NAME: &str = "delete";
 const PROTOCOL_VERSION: u32 = 2;
-const MIN_RECALL: &str = "1.1.0-rc.3";
+const MIN_RECALL: &str = "1.2.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
@@ -57,10 +57,34 @@ struct DeleteArgs {
     source_id: Option<String>,
     #[arg(
         long,
-        conflicts_with_all = ["ids", "ids_file"],
+        conflicts_with_all = ["ids", "ids_file", "max_messages", "title_contains", "older_than_days", "project"],
         help = "Delete native files for sessions already forgotten in Recall"
     )]
     forgotten: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["ids", "ids_file", "source_id", "forgotten"],
+        help = "Match local sessions with message_count <= N"
+    )]
+    max_messages: Option<u64>,
+    #[arg(
+        long,
+        conflicts_with_all = ["ids", "ids_file", "source_id", "forgotten"],
+        help = "Match local sessions whose title contains TEXT (case-insensitive; repeatable)"
+    )]
+    title_contains: Vec<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["ids", "ids_file", "source_id", "forgotten"],
+        help = "Match local sessions whose last activity is older than DAYS"
+    )]
+    older_than_days: Option<u64>,
+    #[arg(
+        long,
+        conflicts_with_all = ["ids", "ids_file", "source_id", "forgotten"],
+        help = "Project scope for filter queries (path, owner/repo, URL, or all; omitted scopes to current directory)"
+    )]
+    project: Option<String>,
     #[arg(long, help = "Do not cascade delete child subagent sessions")]
     no_children: bool,
     #[arg(
@@ -162,14 +186,23 @@ fn run(cli: Cli) -> Result<()> {
                 DeleteMode::Trash
             };
             let include_children = !args.no_children;
+            let filter = SessionFilter {
+                project: args.project,
+                max_messages: args.max_messages,
+                title_contains: args.title_contains,
+                older_than_days: args.older_than_days,
+            };
             let resolved = resolve_targets(
                 &recall,
-                &args.ids,
-                args.source.as_deref(),
-                args.source_id.as_deref(),
-                args.forgotten,
-                include_children,
-                args.continue_on_error,
+                &ResolveRequest {
+                    ids: &args.ids,
+                    source: args.source.as_deref(),
+                    source_id: args.source_id.as_deref(),
+                    forgotten: args.forgotten,
+                    filter: &filter,
+                    include_children,
+                    continue_on_error: args.continue_on_error,
+                },
             )?;
             let mut report = execute_batch(
                 &recall,

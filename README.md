@@ -15,7 +15,7 @@ Users can also invoke `recall delete ...` through standard Recall extension disp
 
 ## Commands
 
-- `recall-delete delete [--id <id>...] [--ids-file <path>] [--source <src> --source-id <sid>] [--forgotten [--source <src> [--source-id <sid>]]] [--no-children] [--permanent | --index-only] [--dry-run] [--continue-on-error] [--format text|json]`
+- `recall-delete delete [--id <id>...] [--ids-file <path>] [--source <src> --source-id <sid>] [--max-messages <n>] [--title-contains <text>...] [--older-than-days <days>] [--project <scope>] [--forgotten [--source <src> [--source-id <sid>]]] [--no-children] [--permanent | --index-only] [--dry-run] [--continue-on-error] [--format text|json]`
 - `recall-delete trash list [--format text|json]`
 - `recall-delete trash restore <entry> [--batch] [--format text|json]`
 - `recall-delete trash purge <entry> --yes [--format text|json]`
@@ -23,7 +23,7 @@ Users can also invoke `recall delete ...` through standard Recall extension disp
 
 ## Recall Core CLI Protocol
 
-All index reads and writes go through `RECALL_BIN`. `recall-delete` never opens `recall.db` directly and requires Recall `1.1.0-rc.3` or later (`protocol = 2`, `min_recall = "1.1.0-rc.3"`).
+All index reads and writes go through `RECALL_BIN`. `recall-delete` never opens `recall.db` directly and requires Recall `1.2.0` or later (`protocol = 2`, `min_recall = "1.2.0"`).
 
 1. **Inspect sessions before deleting**
    - `RECALL_BIN session show --id <id> --format json`
@@ -42,7 +42,7 @@ All index reads and writes go through `RECALL_BIN`. `recall-delete` never opens 
 
 ## Status
 
-Implements the protocol-v2 `delete` and `trash` CLI (`list`, `restore`, `purge`, `empty`), recursive parent-subagent cascade handling, trusted-root file adapters (`claude-code`, `codex`, `pi`, `omp`, `droid`, `opencode`, `gemini-cli`, `antigravity`, `antigravity-cli`, `cline`, `roo`, `deepseek-harness`, `kimi-code`), and `min_recall = "1.1.0-rc.3"`.
+Implements the protocol-v2 `delete` and `trash` CLI (`list`, `restore`, `purge`, `empty`), recursive parent-subagent cascade handling, trusted-root file adapters (`claude-code`, `codex`, `pi`, `omp`, `droid`, `opencode`, `gemini-cli`, `antigravity`, `antigravity-cli`, `cline`, `roo`, `deepseek-harness`, `kimi-code`), and `min_recall = "1.2.0"`.
 
 ## License
 
