@@ -1,6 +1,6 @@
 # recall-delete
 
-Official session delete and trash extension for [Recall](https://github.com/samzong/Recall).
+Official session delete and trash extension for [Recall](https://github.com/recall-org/Recall).
 
 This repository hosts source-native session deletion and trash management. Recall Core stays read-only toward external coding agent storage, while `recall-delete` owns source-file deletion, trash staging, and restore workflows.
 
