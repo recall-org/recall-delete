@@ -153,6 +153,9 @@ fn manifest_json() -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL_VERSION,
         "min_recall": MIN_RECALL,
+        "capabilities": {
+            "session_trash": 1,
+        },
     })
 }
 
