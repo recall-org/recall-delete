@@ -39,5 +39,6 @@ jobs:
           assert manifest["version"] == package["version"]
           assert type(manifest["protocol"]) is int and manifest["protocol"] == 2
           assert isinstance(manifest["min_recall"], str) and re.fullmatch(version, manifest["min_recall"])
+          assert manifest["capabilities"] == {"session_trash": 1}
           print(json.dumps(manifest, sort_keys=True))
           PYTHON

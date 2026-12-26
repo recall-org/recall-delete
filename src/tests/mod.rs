@@ -22,6 +22,7 @@ fn manifest_matches_package_and_protocol_contract() {
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest["protocol"], 2);
     assert_eq!(manifest["min_recall"], "1.2.0");
+    assert_eq!(manifest["capabilities"], json!({ "session_trash": 1 }));
 }
 
 #[test]
